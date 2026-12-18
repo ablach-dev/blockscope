@@ -8,7 +8,7 @@ A portable disk usage analyzer for Windows. Find large folders in a live tree wi
 
 </div>
 
-![Blockscope's monochrome folder chooser on Windows](preview.png)
+![Blockscope 0.1.2 for Windows showing the folder and drive chooser](blockscope-0.1.2.png)
 
 ## Getting started
 
@@ -20,10 +20,11 @@ Each launch uses a temporary WebView2 profile under `%TEMP%`. Blockscope removes
 
 | To | Do this |
 | --- | --- |
-| Find the largest items | Sort by **Size**, or click a segment in the distribution bar. |
+| Find the largest items | Sort by **Size**, or hover over the distribution bar to see each item's name and size. Click a folder segment to expand it. |
 | Explore a folder | Click anywhere on its row to expand it in place. Click again to collapse it. |
 | Work with an item | Right-click for Open, Show in Explorer, Copy, Copy as path, Rename, Delete or Properties. |
 | Change locations | Use the folder icon to start another scan. The home icon clears the results. |
+| Track a deletion | Follow the item name and elapsed time while Windows moves it to the Recycle Bin. Your scan keeps running. |
 | Keep a partial result | Stop the scan. Rescan when you want fresh totals. |
 
 ## Reading the numbers
