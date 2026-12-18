@@ -477,6 +477,24 @@
       border: 0;
       box-shadow: inset -2px 0 var(--panel);
     }
+    #mapTip {
+      position: fixed;
+      z-index: 12;
+      pointer-events: none;
+      background: #111;
+      border: 1px solid #555;
+      color: white;
+      box-shadow: 0 4px 16px #0009;
+      padding: 6px 9px;
+      font-size: 14px;
+      max-width: min(340px, 90vw);
+      overflow-wrap: anywhere;
+    }
+    #mapTip span {
+      color: var(--muted);
+      margin-left: 10px;
+      white-space: nowrap;
+    }
     #map > *:hover {
       filter: brightness(1.2);
     }
@@ -623,6 +641,49 @@
       background: var(--panel);
       border: 1px solid var(--line);
     }
+    #operation {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 8;
+      width: min(430px, 90vw);
+      padding: 16px 18px;
+      border: 1px solid #444;
+      background: #111;
+      box-shadow: 0 8px 32px #0009;
+      pointer-events: none;
+    }
+    #operationTime {
+      float: right;
+      color: var(--muted);
+    }
+    #operationName {
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--muted);
+      margin-top: 6px;
+    }
+    #operationProgress {
+      height: 3px;
+      overflow: hidden;
+      background: #333;
+      margin-top: 12px;
+    }
+    #operationProgress:after {
+      content: "";
+      display: block;
+      height: 100%;
+      background: linear-gradient(
+        90deg,
+        transparent 30%,
+        white 50%,
+        transparent 70%
+      );
+      animation: sweep 1.1s linear infinite;
+    }
     #update {
       width: min(444px, 90vw);
       padding: 0;
@@ -757,6 +818,7 @@
           <div><small>Scan time</small><strong id="time">—</strong></div>
         </div>
         <div id="map" aria-label="Size distribution"></div>
+        <div id="mapTip" role="tooltip" hidden></div>
       </section>
       <main id="results" hidden>
         <div class="actions">
@@ -864,6 +926,16 @@
       <button value="cancel" formnovalidate>Cancel</button>
     </form>
   </dialog>
+  <div id="operation" hidden>
+    <span id="operationTime"></span>
+    <span role="status" id="operationStatus"></span>
+    <span id="operationName"></span>
+    <div
+      id="operationProgress"
+      role="progressbar"
+      aria-label="Moving item to Recycle Bin"
+    ></div>
+  </div>
   <dialog id="confirm" aria-labelledby="confirmTitle">
     <h2 id="confirmTitle">Move to Recycle Bin?</h2>
     <p id="itemPath"></p>
@@ -1130,6 +1202,7 @@
     }
     async function load(rescan = false) {
       const token = ++generation;
+      hideTip();
       stopped = false;
       closeMenu();
       expanded.clear();
@@ -1157,14 +1230,7 @@
             $("context").hidden &&
             !document.querySelector("dialog[open]")
           ) {
-            data = d;
-            revision++;
-            state(
-              d.live ? "Scanning" : stopped ? "Stopped" : "Complete",
-              d.live,
-            );
-            $("explore").disabled = false;
-            render();
+            applySnapshot(d);
             if (!d.live) return;
           }
           await new Promise((r) => setTimeout(r, 350));
@@ -1176,6 +1242,102 @@
           fail(e);
         }
       }
+    }
+    function applySnapshot(d) {
+      data = d;
+      revision++;
+      state(d.live ? "Scanning" : stopped ? "Stopped" : "Complete", d.live);
+      $("explore").disabled = false;
+      render();
+    }
+    let recycling = false,
+      hideOperation;
+    async function recycle(send, r) {
+      recycling = true;
+      clearTimeout(hideOperation);
+      $("notice").hidden = true;
+      const started = performance.now();
+      const tick = () => {
+        $("operationTime").textContent =
+          ((performance.now() - started) / 1000).toFixed(1) + " s";
+      };
+      const timer = setInterval(tick, 100);
+      tick();
+      $("operationName").textContent = r[0];
+      $("operationStatus").textContent = "Moving to Recycle Bin…";
+      $("operation").hidden = $("operationProgress").hidden = false;
+      for (const id of ["newScan", "refresh", "clear"]) $(id).disabled = true;
+      try {
+        await send("recycle");
+        if (r[2] != null) expanded.delete(r[2]);
+        $("operationStatus").textContent = "Moved to Recycle Bin";
+        applySnapshot(await api(0));
+      } catch (error) {
+        $("operationStatus").textContent = "Could not complete deletion";
+        $("operationName").textContent = error.message;
+        fail(error);
+      } finally {
+        clearInterval(timer);
+        tick();
+        $("operationProgress").hidden = true;
+        hideOperation = setTimeout(() => {
+          $("operation").hidden = true;
+        }, 2200);
+        for (const id of ["newScan", "refresh", "clear"])
+          $(id).disabled = false;
+        recycling = false;
+      }
+    }
+    const mapTip = $("mapTip");
+    let hovered = null,
+      tipX = 0,
+      tipY = 0;
+    function hideTip() {
+      hovered = null;
+      mapTip.hidden = true;
+    }
+    function showTip(segment, x, y) {
+      if (!segment?.dataset.label) {
+        hideTip();
+        return;
+      }
+      hovered = segment;
+      tipX = x;
+      tipY = y;
+      const label = segment.dataset.label;
+      if (mapTip.dataset.label !== label) {
+        mapTip.dataset.label = label;
+        mapTip.replaceChildren(
+          segment.dataset.name,
+          node("span", segment.dataset.size),
+        );
+      }
+      mapTip.hidden = false;
+      mapTip.style.left =
+        Math.max(
+          6,
+          Math.min(
+            x - mapTip.offsetWidth / 2,
+            innerWidth - mapTip.offsetWidth - 6,
+          ),
+        ) + "px";
+      const top = y - mapTip.offsetHeight - 12;
+      mapTip.style.top = (top < 55 ? y + 18 : top) + "px";
+    }
+    $("map").onpointermove = (e) => showTip(e.target, e.clientX, e.clientY);
+    $("map").onpointerleave = hideTip;
+    $("map").onfocusin = (e) => {
+      const rect = e.target.getBoundingClientRect();
+      showTip(e.target, rect.left + rect.width / 2, rect.top);
+    };
+    $("map").onfocusout = hideTip;
+    $("workspace").addEventListener("scroll", hideTip);
+    window.addEventListener("blur", hideTip);
+    function labelSegment(segment, name, size) {
+      segment.dataset.name = name;
+      segment.dataset.size = bytes(size);
+      segment.dataset.label = name + " · " + segment.dataset.size;
+      segment.setAttribute("aria-label", segment.dataset.label);
     }
     function render() {
       const d = data;
@@ -1205,7 +1367,7 @@
         rest -= r[1];
         r[3] = palette[i];
         const b = segment(r[2] == null ? "span" : "button");
-        b.title = r[0] + " · " + bytes(r[1]);
+        labelSegment(b, r[0], r[1]);
         b.style.background = r[3];
         b.style.width = (r[1] / d.bytes) * 100 + "%";
         if (r[2] != null) {
@@ -1222,11 +1384,12 @@
       }
       if (rest) {
         const b = segment("span");
-        b.title = "Other · " + bytes(rest);
+        labelSegment(b, "Other", rest);
         b.style.width = (rest / d.bytes) * 100 + "%";
         b.style.background = palette[6];
       }
       while (map.childElementCount > segments) map.lastElementChild.remove();
+      if (hovered) showTip(hovered.isConnected ? hovered : null, tipX, tipY);
       filter();
     }
     function filter() {
@@ -1267,6 +1430,7 @@
     $("workspace").addEventListener("scroll", closeMenu);
     async function context(e, row, r, parent, deleteKey = false) {
       e.preventDefault();
+      if (recycling) return;
       closeMenu();
       const token = menuToken;
       const key = [data.session, parent, r[4]];
@@ -1319,15 +1483,16 @@
                   $("itemPath").textContent = info.path;
                   $("warning").textContent =
                     r[2] != null
-                      ? "Includes all contents, even files not yet scanned. The scan will restart."
-                      : "The scan will restart after the file is moved.";
+                      ? "This moves the entire folder, including files not yet scanned."
+                      : "You can restore this file from the Windows Recycle Bin.";
                 }
                 dialog.returnValue = "";
                 dialog.onclose = async () => {
                   if (dialog.returnValue !== (rename ? "rename" : "delete"))
                     return;
                   try {
-                    await send(action, rename ? $("newName").value : "");
+                    if (!rename) return recycle(send, r);
+                    await send(action, $("newName").value);
                     load();
                   } catch (e) {
                     fail(e);
@@ -1459,7 +1624,11 @@
       }
       async function refreshBranch() {
         if (loading) return;
-        if (childData && (!childData.live || updatedAt === revision)) {
+        if (
+          childData &&
+          childData.revision === r[6] &&
+          (!childData.live || updatedAt === revision)
+        ) {
           drawChildren();
           return;
         }
@@ -1468,6 +1637,7 @@
         try {
           const child = await api(r[2]);
           if (!group.isConnected || child.session !== data?.session) return;
+          if (child.revision < r[6]) return;
           updatedAt = snapshot;
           childData = child;
           if (!branch.hidden) drawChildren();
@@ -1509,6 +1679,7 @@
       await api("stop");
     };
     $("clear").onclick = () => {
+      hideTip();
       generation++;
       closeMenu();
       root = "";

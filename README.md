@@ -32,7 +32,7 @@ Sizes are logical file lengths, not allocated disk space. Shares are relative to
 
 ## File safety
 
-**Delete** asks for confirmation and sends the item to the Windows Recycle Bin. There is no permanent-delete fallback. Deleting a folder includes everything inside it, even if the scan is still running. Renaming or recycling an item starts a fresh scan.
+**Delete** asks for confirmation and sends the item to the Windows Recycle Bin in the background. There is no permanent-delete fallback. Deleting a folder includes everything inside it, even if the scan is still running. Once Windows confirms the move, the row disappears and its parent totals update without restarting the scan. Renaming still starts a fresh scan.
 
 Right-click a file or folder and choose **Delete**, or focus the row and press **Del**. Blockscope protects the Windows installation, boot and recovery data, drive and profile roots, core application container roots and the running executable. Ordinary items inside AppData, ProgramData and Program Files are not blocked just because of their location. Removing application files can still break the affected app. Windows permissions and Recycle Bin restrictions apply.
 

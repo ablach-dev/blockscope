@@ -74,12 +74,16 @@ impl Scan {
         };
         self.progress.snapshot(id, live, elapsed, self.session)
     }
-    fn item(&self, request: &str) -> Result<(PathBuf, String), String> {
+    fn selection(&self, request: &str) -> Result<(usize, usize, String), String> {
         let (session, folder, slot, name): (u64, usize, usize, String) =
             serde_json::from_str(request).map_err(|e| e.to_string())?;
         if session != self.session {
             return Err("Scan changed. Select the item again.".into());
         }
+        Ok((folder, slot, name))
+    }
+    fn item(&self, request: &str) -> Result<(PathBuf, String), String> {
+        let (folder, slot, name) = self.selection(request)?;
         Ok((self.progress.target(&self.root, folder, slot)?, name))
     }
 }
@@ -113,6 +117,7 @@ enum AppEvent {
     Request((u64, String, String)),
     Checked(u64, Option<update::Release>),
     Downloaded(u64, std::io::Result<tempfile::NamedTempFile>),
+    Recycled(u64, Result<(), String>),
 }
 
 fn main() -> wry::Result<()> {
@@ -150,6 +155,8 @@ fn main() -> wry::Result<()> {
     let mut available: Option<update::Release> = None;
     let mut scan: Option<Scan> = None;
     let mut maximized = false;
+    let mut recycling = false;
+    let mut close_after_recycle = false;
     // WebView2 keeps its profile locked until the browser process exits.
     let mut pid = 0;
     let browser = unsafe {
@@ -166,7 +173,7 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                *flow = ControlFlow::Exit;
+                if recycling { close_after_recycle=true; } else { *flow=ControlFlow::Exit; }
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
@@ -204,6 +211,18 @@ fn main() -> wry::Result<()> {
                 };
                 let _ = view.evaluate_script(&format!("receive({id},{response})"));
             }
+            Event::UserEvent(AppEvent::Recycled(id,result))=>{
+                recycling=false;
+                if close_after_recycle {
+                    *flow=ControlFlow::Exit;
+                    return;
+                }
+                let response=match result{
+                    Ok(())=>json!(true),
+                    Err(error)=>json!({"error":error}),
+                };
+                let _=view.evaluate_script(&format!("receive({id},{response})"));
+            }
             Event::UserEvent(AppEvent::Request((id, route, path))) => {
                 let result = match route.as_str() {
                     "checkUpdate" => {
@@ -224,8 +243,32 @@ fn main() -> wry::Result<()> {
                         json!({"error":"No verified release is available."})
                     }
                     "close" => {
-                        *flow = ControlFlow::Exit;
+                        if recycling {close_after_recycle=true;} else {*flow=ControlFlow::Exit;}
                         return;
+                    }
+                    "scan" | "clear" | "rename" | "recycle" if recycling => {
+                        json!({"error":"Wait for the current Recycle Bin operation to finish."})
+                    }
+                    "recycle" => {
+                        let selection=scan.as_ref().ok_or("No active scan".to_owned()).and_then(|s|s.selection(&path).map(|target|(s,target)));
+                        match selection {
+                            Err(error)=>json!({"error":error}),
+                            Ok((s,(folder,slot,_)))=>{
+                                let progress=s.progress.clone();
+                                let root=s.root.clone();
+                                let done=updates.clone();
+                                recycling=true;
+                                thread::spawn(move||{
+                                    let result=progress.target(&root,folder,slot).and_then(|item|{
+                                        items::action("recycle",&item,"")?;
+                                        progress.remove(folder,slot);
+                                        Ok(())
+                                    });
+                                    let _=done.send_event(AppEvent::Recycled(id,result));
+                                });
+                                return;
+                            }
+                        }
                     }
                     "minimize" => {
                         window.set_minimized(true);
@@ -259,7 +302,7 @@ fn main() -> wry::Result<()> {
                         scan = None;
                         Value::Null
                     }
-                    "details" | "open" | "copy" | "copyPath" | "rename" | "recycle" | "reveal" => {
+                    "details" | "open" | "copy" | "copyPath" | "rename" | "reveal" => {
                         let result = scan
                             .as_ref()
                             .ok_or_else(|| "No active scan".to_string())
@@ -268,7 +311,7 @@ fn main() -> wry::Result<()> {
                         match result {
                             Err(error) => json!({"error":error}),
                             Ok(value) => {
-                                if matches!(route.as_str(), "recycle" | "rename") {
+                                if route == "rename" {
                                     let root = scan.as_ref().unwrap().root.clone();
                                     scan = Some(Scan::new(root, id));
                                 }

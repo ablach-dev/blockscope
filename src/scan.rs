@@ -20,6 +20,8 @@ struct Index {
     folders: Vec<Folder>,
     totals: Totals,
     skipped: usize,
+    // Only one DFS branch is active. Ignore its outstanding reads if it was recycled.
+    pruning: Option<usize>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -45,7 +47,8 @@ struct Entry {
 }
 struct Folder {
     parent: Option<(usize, usize)>,
-    entries: Vec<Entry>,
+    entries: Vec<Option<Entry>>,
+    revision: usize,
     start: Totals,
     finished: Option<Totals>,
 }
@@ -59,6 +62,7 @@ impl Progress {
     pub fn walk(&self, path: &Path) -> io::Result<()> {
         self.index.lock().unwrap().folders.push(Folder {
             parent: None,
+            revision: 0,
             entries: vec![],
             start: Totals::default(),
             finished: None,
@@ -94,12 +98,16 @@ impl Progress {
                 None
             };
             let mut idx = self.index.lock().unwrap();
+            if idx.pruning.is_some() {
+                return;
+            }
             let child = if children.is_some() {
                 idx.totals.dirs += 1;
                 let start = idx.totals;
                 let parent = Some((id, idx.folders[id].entries.len()));
                 idx.folders.push(Folder {
                     parent,
+                    revision: 0,
                     entries: vec![],
                     start,
                     finished: None,
@@ -111,29 +119,76 @@ impl Progress {
                 None
             };
             // Never reorder this vector: its indices identify entries across refreshes.
-            idx.folders[id].entries.push(Entry {
+            idx.folders[id].entries.push(Some(Entry {
                 name: name.into(),
                 size: meta.len(),
                 created: meta.creation_time(),
                 folder: child,
-            });
+            }));
             drop(idx);
             if let (Some(items), Some(n)) = (children, child) {
-                self.visit(items, n)
+                self.visit(items, n);
+                let mut idx = self.index.lock().unwrap();
+                if idx.pruning == Some(n) {
+                    idx.pruning = None;
+                } else if idx.pruning.is_some() {
+                    return;
+                }
             }
         }
         let mut idx = self.index.lock().unwrap();
         let totals = idx.totals.since(idx.folders[id].start);
         idx.folders[id].finished = Some(totals);
     }
+    // Remove only after the shell confirms success. Never shift slots or rewind the
+    // global counters: an unrelated, still-running subtree may depend on them.
+    pub fn remove(&self, mut parent: usize, slot: usize) {
+        let mut idx = self.index.lock().unwrap();
+        let entry = idx.folders[parent].entries[slot]
+            .take()
+            .expect("validated recycle target");
+        let delta = if let Some(id) = entry.folder {
+            let mut totals = idx.folders[id].totals(idx.totals);
+            if idx.folders[id].finished.is_none() {
+                idx.pruning = Some(id);
+            }
+            totals.dirs += 1;
+            totals
+        } else {
+            Totals {
+                bytes: entry.size,
+                files: 1,
+                dirs: 0,
+            }
+        };
+        loop {
+            let folder = &mut idx.folders[parent];
+            folder.revision += 1;
+            if let Some(total) = folder.finished {
+                folder.finished = Some(total.since(delta));
+            } else {
+                // Shift the baseline so future discoveries continue to accrue normally.
+                folder.start.bytes += delta.bytes;
+                folder.start.files += delta.files;
+                folder.start.dirs += delta.dirs;
+            }
+            let Some((ancestor, _)) = folder.parent else {
+                break;
+            };
+            parent = ancestor;
+        }
+    }
     pub fn snapshot(&self, id: usize, live: bool, ms: u128, session: u64) -> Value {
         let idx = self.index.lock().unwrap();
         let mut totals = Totals::default();
+        let mut revision = 0;
         let mut rows = vec![];
         if let Some(folder) = idx.folders.get(id) {
             totals = folder.totals(idx.totals);
+            revision = folder.revision;
             rows.reserve(folder.entries.len());
             for (slot, e) in folder.entries.iter().enumerate() {
+                let Some(e) = e else { continue };
                 let totals = e.folder.map(|n| idx.folders[n].totals(idx.totals));
                 rows.push(json!([
                     e.name,
@@ -141,7 +196,8 @@ impl Progress {
                     e.folder,
                     null,
                     slot,
-                    totals.map(|t| t.files)
+                    totals.map(|t| t.files),
+                    e.folder.map(|n| idx.folders[n].revision)
                 ]));
             }
         } else if id != 0 {
@@ -150,7 +206,7 @@ impl Progress {
         let skipped = idx.skipped;
         drop(idx);
         rows.sort_unstable_by_key(|r| std::cmp::Reverse(r[1].as_u64()));
-        json!({"session":session,"live":live,"rows":rows,"bytes":totals.bytes,"files":totals.files,"dirs":totals.dirs,"ms":ms,"skipped":skipped})
+        json!({"session":session,"revision":revision,"live":live,"rows":rows,"bytes":totals.bytes,"files":totals.files,"dirs":totals.dirs,"ms":ms,"skipped":skipped})
     }
     // Resolve only indexed entries, never a path supplied by the webview.
     pub fn target(&self, root: &Path, mut folder: usize, slot: usize) -> Result<PathBuf, String> {
@@ -159,7 +215,11 @@ impl Progress {
         let mut next = slot;
         loop {
             let dir = idx.folders.get(folder).ok_or("Unknown folder")?;
-            let e = dir.entries.get(next).ok_or("Unknown item")?;
+            let e = dir
+                .entries
+                .get(next)
+                .and_then(Option::as_ref)
+                .ok_or("Item no longer exists")?;
             parts.push((e.name.clone(), e.created, e.folder.is_some()));
             let Some(parent) = dir.parent else { break };
             (folder, next) = parent;
@@ -177,5 +237,82 @@ impl Progress {
             }
         }
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtracts_nested_items_once_and_preserves_sibling_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("photos/trip")).unwrap();
+        fs::write(root.join("photos/trip/a"), [0; 10]).unwrap();
+        fs::write(root.join("photos/b"), [0; 5]).unwrap();
+        fs::write(root.join("keep"), [0; 2]).unwrap();
+        let p = Progress::default();
+        p.walk(root).unwrap();
+        let snapshot = |id| p.snapshot(id, false, 0, 1);
+        let before = snapshot(0);
+        let photos = before["rows"][0][2].as_u64().unwrap() as usize;
+        let keep = before["rows"][1][4].as_u64().unwrap() as usize;
+        let folder = snapshot(photos);
+        let trip = folder["rows"][0][2].as_u64().unwrap() as usize;
+        let slot = folder["rows"][0][4].as_u64().unwrap() as usize;
+        p.remove(trip, 0);
+        assert_eq!(snapshot(photos)["bytes"], 5);
+        assert_eq!(snapshot(0)["bytes"], 7);
+        assert_eq!(snapshot(0)["files"], 2);
+        p.remove(photos, slot);
+        assert_eq!(snapshot(0)["dirs"], 1);
+        assert!(p.target(root, photos, slot).is_err());
+        assert_eq!(p.target(root, 0, keep).unwrap(), root.join("keep"));
+        assert_eq!(snapshot(photos)["rows"][0][0], "b");
+    }
+
+    #[test]
+    fn active_branch_removal_does_not_charge_later_siblings() {
+        let p = Progress::default();
+        let mut idx = p.index.lock().unwrap();
+        idx.totals = Totals {
+            bytes: 12,
+            files: 2,
+            dirs: 1,
+        };
+        idx.folders.push(Folder {
+            parent: None,
+            revision: 0,
+            start: Totals::default(),
+            finished: None,
+            entries: vec![Some(Entry {
+                name: "partial".into(),
+                folder: Some(1),
+                created: 0,
+                size: 0,
+            })],
+        });
+        idx.folders.push(Folder {
+            parent: Some((0, 0)),
+            revision: 0,
+            start: Totals {
+                dirs: 1,
+                ..Totals::default()
+            },
+            finished: None,
+            entries: vec![],
+        });
+        drop(idx);
+        p.remove(0, 0);
+        let after = p.snapshot(0, true, 0, 1);
+        assert_eq!(after["bytes"], 0);
+        assert_eq!(after["dirs"], 0);
+        assert_eq!(after["files"], 0);
+        let mut idx = p.index.lock().unwrap();
+        idx.totals.bytes += 9;
+        idx.totals.files += 1;
+        drop(idx);
+        assert_eq!(p.snapshot(0, true, 0, 1)["bytes"], 9);
     }
 }
