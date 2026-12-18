@@ -1,0 +1,302 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod items;
+mod scan;
+mod update;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use scan::Progress;
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering::Relaxed},
+    thread,
+    time::Instant,
+};
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    window::{Icon, ResizeDirection, WindowBuilder},
+};
+use wry::WebViewBuilder;
+
+struct Scan {
+    started: Instant,
+    root: PathBuf,
+    progress: Arc<Progress>,
+    worker: Option<thread::JoinHandle<std::io::Result<u128>>>,
+    session: u64,
+    error: Option<String>,
+    elapsed: u128,
+}
+impl Scan {
+    fn new(root: PathBuf, session: u64) -> Self {
+        let progress = Arc::new(Progress::default());
+        let p = progress.clone();
+        let start = Instant::now();
+        let path = root.clone();
+        let worker = thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(move || {
+                p.walk(&path)?;
+                Ok(start.elapsed().as_millis())
+            })
+            .unwrap();
+        Self {
+            started: start,
+            root,
+            progress,
+            worker: Some(worker),
+            session,
+            error: None,
+            elapsed: 0,
+        }
+    }
+    fn view(&mut self, id: usize) -> Value {
+        if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            match self.worker.take().unwrap().join().unwrap() {
+                Ok(result) => self.elapsed = result,
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+        if let Some(e) = &self.error {
+            return json!({"error":e});
+        }
+        let live = self.worker.is_some();
+        let elapsed = if live {
+            self.started.elapsed().as_millis()
+        } else {
+            self.elapsed
+        };
+        self.progress.snapshot(id, live, elapsed, self.session)
+    }
+    fn item(&self, request: &str) -> Result<(PathBuf, String), String> {
+        let (session, folder, slot, name): (u64, usize, usize, String) =
+            serde_json::from_str(request).map_err(|e| e.to_string())?;
+        if session != self.session {
+            return Err("Scan changed. Select the item again.".into());
+        }
+        Ok((self.progress.target(&self.root, folder, slot)?, name))
+    }
+}
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.progress.stop.store(true, Relaxed);
+    }
+}
+
+fn app_icon() -> Icon {
+    let mut pixels = vec![0; 36 * 36 * 4];
+    for (x, y, w, h) in [
+        (0, 0, 16, 16),
+        (20, 0, 16, 7),
+        (20, 11, 16, 5),
+        (0, 20, 7, 16),
+        (11, 20, 5, 16),
+        (20, 20, 16, 16),
+    ] {
+        for row in y..y + h {
+            for col in x..x + w {
+                let i = (row * 36 + col) * 4;
+                pixels[i..i + 4].fill(255);
+            }
+        }
+    }
+    Icon::from_rgba(pixels, 36, 36).unwrap()
+}
+
+enum AppEvent {
+    Request((u64, String, String)),
+    Available(update::Release),
+    Downloaded(std::io::Result<tempfile::NamedTempFile>),
+}
+
+fn main() -> wry::Result<()> {
+    let events = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    let proxy = events.create_proxy();
+    let window = WindowBuilder::new()
+        .with_title("Blockscope")
+        .with_decorations(false)
+        .with_window_icon(Some(app_icon()))
+        .with_inner_size(LogicalSize::new(1240., 840.))
+        .with_min_inner_size(LogicalSize::new(650., 480.))
+        .build(&events)
+        .unwrap();
+    let html = include_str!("index.html")
+        .replace(
+            "FONT_DATA",
+            &STANDARD.encode(include_bytes!("../pixel.woff2")),
+        )
+        .replace("FONT_LICENSE", include_str!("../FONT-LICENSE.txt"));
+    let initial_navigation = std::cell::Cell::new(true);
+    let view = WebViewBuilder::new()
+        .with_html(html)
+        .with_navigation_handler(move |_| initial_navigation.replace(false))
+        .with_background_color((0, 0, 0, 255))
+        .with_ipc_handler(move |request| {
+            if let Ok(message) = serde_json::from_str(request.body()) {
+                let _ = proxy.send_event(AppEvent::Request(message));
+            }
+        })
+        .build(&window)?;
+    let updates = events.create_proxy();
+    let check = updates.clone();
+    thread::spawn(move || {
+        if let Some(release) = update::Release::latest() {
+            let _ = check.send_event(AppEvent::Available(release));
+        }
+    });
+    let mut scan: Option<Scan> = None;
+    let mut maximized = false;
+    events.run(move |event, _, flow| {
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                let next = window.is_maximized();
+                if maximized != next {
+                    maximized = next;
+                    let _ = view.evaluate_script(&format!("setMaximized({next})"));
+                }
+            }
+            Event::UserEvent(AppEvent::Available(release))=>{
+                let answer=rfd::MessageDialog::new().set_parent(&window)
+                    .set_title("Blockscope update")
+                    .set_description(format!("Blockscope {} is available. Download and install it for the next launch? Your current scan will stay open.",release.version))
+                    .set_buttons(rfd::MessageButtons::YesNo).show();
+                if answer==rfd::MessageDialogResult::Yes {
+                    let done=updates.clone();
+                    thread::spawn(move||{
+                        let _=done.send_event(AppEvent::Downloaded(release.download()));
+                    });
+                }
+            }
+            Event::UserEvent(AppEvent::Downloaded(result))=>{
+                let message=match result {
+                    Err(e)=>format!("Update download failed: {e}"),
+                    Ok(file)=>match self_replace::self_replace(file.path()){
+                        Ok(())=>"Update installed. Close and reopen Blockscope to use it.".to_string(),
+                        Err(e)=>{
+                            let save=rfd::FileDialog::new().set_parent(&window)
+                                .set_title("Could not replace Blockscope. Save the update as a new file")
+                                .set_file_name("Blockscope.exe").add_filter("Windows application",&["exe"]).save_file();
+                            match save{
+                                Some(dest)=>match update::save_copy(file.path(),&dest){
+                                    Ok(())=>format!("Update saved. Launch {} to use it.",dest.display()),
+                                    Err(e)=>format!("Could not save the update: {e}")
+                                },
+                                None=>format!("Update not installed: {e}")
+                            }
+                        }
+                    }
+                };
+                rfd::MessageDialog::new().set_parent(&window).set_title("Blockscope update").set_description(message).show();
+            }
+            Event::UserEvent(AppEvent::Request((id, route, path))) => {
+                let result = match route.as_str() {
+                    "close" => {
+                        *flow = ControlFlow::Exit;
+                        return;
+                    }
+                    "minimize" => {
+                        window.set_minimized(true);
+                        Value::Null
+                    }
+                    "maximize" => {
+                        window.set_maximized(!window.is_maximized());
+                        Value::Null
+                    }
+                    "drag" => {
+                        let _ = window.drag_window();
+                        Value::Null
+                    }
+                    "resize" => {
+                        use ResizeDirection::*;
+                        let edge = match path.as_str() {
+                            "n" => North,
+                            "s" => South,
+                            "w" => West,
+                            "e" => East,
+                            "nw" => NorthWest,
+                            "ne" => NorthEast,
+                            "sw" => SouthWest,
+                            "se" => SouthEast,
+                            _ => return,
+                        };
+                        let _ = window.drag_resize_window(edge);
+                        Value::Null
+                    }
+                    "clear" => {
+                        scan = None;
+                        Value::Null
+                    }
+                    "details" | "open" | "copy" | "copyPath" | "rename" | "recycle" | "reveal" => {
+                        let result = scan
+                            .as_ref()
+                            .ok_or_else(|| "No active scan".to_string())
+                            .and_then(|s| s.item(&path))
+                            .and_then(|(item, name)| items::action(&route, &item, &name));
+                        match result {
+                            Err(error) => json!({"error":error}),
+                            Ok(value) => {
+                                if matches!(route.as_str(), "recycle" | "rename") {
+                                    let root = scan.as_ref().unwrap().root.clone();
+                                    scan = Some(Scan::new(root, id));
+                                }
+                                value
+                            }
+                        }
+                    }
+                    "explore" => {
+                        if let Some(s) = &scan {
+                            match std::process::Command::new("explorer.exe")
+                                .arg(&s.root)
+                                .spawn()
+                            {
+                                Ok(_) => Value::Null,
+                                Err(e) => json!({"error":e.to_string()}),
+                            }
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    "pick" => json!(
+                        rfd::FileDialog::new()
+                            .set_parent(&window)
+                            .set_title("Select a folder or drive")
+                            .pick_folder()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    ),
+                    "scan" => {
+                        let path = PathBuf::from(path);
+                        if path.is_absolute() {
+                            scan = Some(Scan::new(path, id));
+                            json!(true)
+                        } else {
+                            json!({"error":"Enter an absolute folder or drive path."})
+                        }
+                    }
+                    "stop" => {
+                        if let Some(s) = &scan {
+                            s.progress.stop.store(true, Relaxed);
+                        }
+                        json!(true)
+                    }
+                    _ => match (route.parse(), scan.as_mut()) {
+                        (Ok(folder), Some(scan)) => scan.view(folder),
+                        _ => json!({"error":"Choose a folder before scanning."}),
+                    },
+                };
+                let _ = view.evaluate_script(&format!("receive({id},{result})"));
+            }
+            _ => {}
+        }
+    })
+}
