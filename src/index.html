@@ -909,7 +909,7 @@
     ></div>
     <div id="updateActions">
       <button id="later" autofocus>Not now</button>
-      <button id="install">Download and install</button>
+      <button id="install">Update and restart</button>
     </div>
   </dialog>
   <dialog id="properties">
@@ -1219,7 +1219,7 @@
         $(id).replaceChildren();
       for (const id of ["size", "files", "dirs", "time"])
         $(id).textContent = "—";
-      $("message").textContent = "Reading folder…";
+      $("message").textContent = "";
       try {
         if (rescan) await api("scan", root);
         while (token === generation) {
@@ -1409,7 +1409,7 @@
         : q
           ? "No matching entries"
           : data.live
-            ? "Reading folder…"
+            ? ""
             : "This folder is empty";
       showRows();
     }
@@ -1588,9 +1588,9 @@
       row.dataset.folder = r[2];
       branch = node("div", null, "branch");
       const children = node("div"),
-        empty = node("div", "Reading folder…", "row"),
+        empty = node("div", "Empty folder", "row"),
         next = node("button", "Show more");
-      next.hidden = true;
+      empty.hidden = next.hidden = true;
       branch.append(children, empty, next);
       group.append(branch);
       row.onclick = () => {
@@ -1618,9 +1618,7 @@
           depth + 1,
         );
         next.hidden = entries.length <= childLimit;
-        empty.hidden = entries.length > 0;
-        if (!entries.length)
-          set(empty, childData.live ? "Reading folder…" : "Empty folder");
+        empty.hidden = childData.live || entries.length > 0;
       }
       async function refreshBranch() {
         if (loading) return;
@@ -1718,7 +1716,7 @@
         .querySelector(".caption")
         .prepend(document.querySelector("header > svg").cloneNode(true));
       $("updateMessage").textContent =
-        `Blockscope ${version} is available. Install it for the next launch without closing your current scan.`;
+        `Blockscope ${version} is available. Installing it will restart Blockscope and clear the current scan.`;
       $("later").onclick = () => dialog.close();
       $("install").onclick = async () => {
         $("updateActions").hidden = true;
@@ -1753,6 +1751,7 @@
       closeMenu();
       dialog.showModal();
     }
+    document.fonts.ready.then(() => api("ready"));
     checkUpdate();
   </script>
 </html>

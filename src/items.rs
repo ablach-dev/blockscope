@@ -43,6 +43,9 @@ fn critical_location(local: &Path, windows: &Path, profile: &Path) -> Option<&'s
         | "recovery"
         | "system volume information"
         | "$recycle.bin"
+        | "$windows.~bt"
+        | "$windows.~ws"
+        | "windows.old"
         | "bootmgr"
         | "bootmgr.efi"
         | "bootsect.bak"
@@ -254,6 +257,10 @@ mod tests {
         for path in [
             r"C:\Windows\System32",
             r"C:\EFI\Microsoft\Boot",
+            r"C:\$WINDOWS.~BT",
+            r"C:\$Windows.~bt\Sources\Rollback",
+            r"D:\$WINDOWS.~WS\Sources",
+            r"C:\Windows.old\Windows",
             r"D:\Boot\BCD",
             r"C:\Users\Alice\NTUSER.DAT",
             r"C:\Users",
@@ -269,6 +276,8 @@ mod tests {
             r"C:\Users\Alice\Downloads",
             r"D:\Projects\Windows\System32",
             r"D:\Backups\Boot",
+            r"D:\Backups\$WINDOWS.~BT",
+            r"C:\Windows.old-project",
             r"C:\WindowsTools",
         ] {
             assert_eq!(check(path), None, "{path}");

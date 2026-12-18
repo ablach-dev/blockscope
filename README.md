@@ -14,7 +14,7 @@ A portable disk usage analyzer for Windows. Find large folders in a live tree wi
 
 Download the single executable and run it from a folder you can write to. No installer or administrator privileges are required. Blockscope uses the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/), included with Windows 11 and most Windows 10 installations.
 
-Nothing is scanned on startup. Click **Select location** and choose a folder or drive. Results appear as the scanner finds entries.
+Blockscope opens centered on its monitor without scanning anything. Click **Select location** and choose a folder or drive. Results appear as the scanner finds entries.
 
 Each launch uses a temporary WebView2 profile under `%TEMP%`. Blockscope removes it on normal exit. It does not require a permanent app folder or keep scan history. If you upgraded from 0.1.0, you can remove the old `Blockscope.exe.WebView2` folder beside the executable after closing Blockscope.
 
@@ -35,13 +35,15 @@ Sizes are logical file lengths, not allocated disk space. Shares are relative to
 
 **Delete** asks for confirmation and sends the item to the Windows Recycle Bin in the background. There is no permanent-delete fallback. Deleting a folder includes everything inside it, even if the scan is still running. Once Windows confirms the move, the row disappears and its parent totals update without restarting the scan. Renaming still starts a fresh scan.
 
-Right-click a file or folder and choose **Delete**, or focus the row and press **Del**. Blockscope protects the Windows installation, boot and recovery data, drive and profile roots, core application container roots and the running executable. Ordinary items inside AppData, ProgramData and Program Files are not blocked just because of their location. Removing application files can still break the affected app. Windows permissions and Recycle Bin restrictions apply.
+Right-click a file or folder and choose **Delete**, or focus the row and press **Del**. Blockscope protects the Windows installation, boot and recovery data, drive and profile roots, core application container roots and the running executable. Windows upgrade folders at the drive root (`$WINDOWS.~BT`, `$WINDOWS.~WS` and `Windows.old`) are read-only in Blockscope. Use **Settings → System → Storage → Temporary files** to review Windows cleanup options.
+
+Ordinary items inside AppData, ProgramData and Program Files are not blocked just because of their location. Removing application files can still break the affected app. Windows permissions and Recycle Bin restrictions apply.
 
 ## Updates and privacy
 
 Scanning runs locally. Blockscope checks the [latest stable GitHub release](https://github.com/ablach-dev/blockscope/releases/latest) in the background on launch. It does not send filenames, paths or scan results. An unavailable network does not prevent scanning.
 
-If a newer version is available, Blockscope asks before downloading it. It checks the executable's size and SHA-256 digest against GitHub's release metadata before installing. Reopen the app to use the new version. If the executable cannot be replaced, choose a new writable location instead. The update flow does not request elevation.
+Choose **Update and restart** to download a newer version. Blockscope checks the executable's size and SHA-256 digest against GitHub's release metadata before installing. If the executable cannot be replaced, choose a new writable location instead. Blockscope then restarts automatically with an empty scan. No administrator privileges are requested. Versions through 0.1.2 require one manual restart after updating.
 
 ## Building from source
 
