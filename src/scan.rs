@@ -208,7 +208,7 @@ impl Progress {
         rows.sort_unstable_by_key(|r| std::cmp::Reverse(r[1].as_u64()));
         json!({"session":session,"revision":revision,"live":live,"rows":rows,"bytes":totals.bytes,"files":totals.files,"dirs":totals.dirs,"ms":ms,"skipped":skipped})
     }
-    // Resolve only indexed entries, never a path supplied by the webview.
+    // Resolve only indexed entries and recheck their identities before file operations.
     pub fn target(&self, root: &Path, mut folder: usize, slot: usize) -> Result<PathBuf, String> {
         let idx = self.index.lock().unwrap();
         let mut parts = vec![];

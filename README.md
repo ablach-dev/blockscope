@@ -2,21 +2,21 @@
 
 # Blockscope
 
-A portable disk usage analyzer for Windows. Find large folders in a live tree without waiting for the scan to finish.
+A portable, native Rust disk usage analyzer for Windows. Find large folders in a live tree without waiting for the scan to finish.
 
 [**Download Blockscope.exe**](https://github.com/ablach-dev/blockscope/releases/latest/download/Blockscope.exe) · [Releases](https://github.com/ablach-dev/blockscope/releases) · [Report an issue](https://github.com/ablach-dev/blockscope/issues)
 
 </div>
 
-![Blockscope 0.1.2 for Windows showing the folder and drive chooser](blockscope-0.1.2.png)
+![Blockscope 0.2.0 for Windows showing the native, animated folder chooser](blockscope-0.2.0.png)
 
 ## Getting started
 
-Download the single executable and run it from a folder you can write to. No installer or administrator privileges are required. Blockscope uses the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/), included with Windows 11 and most Windows 10 installations.
+Download **Blockscope.exe** and run it from a folder you can write to. No installer, administrator privileges, or WebView2 runtime is required. The native interface uses egui and OpenGL, with Geist Pixel embedded in the executable.
 
 Blockscope opens centered on its monitor without scanning anything. Click **Select location** and choose a folder or drive. Results appear as the scanner finds entries.
 
-Each launch uses a temporary WebView2 profile under `%TEMP%`. Blockscope removes it on normal exit. It does not require a permanent app folder or keep scan history. If you upgraded from 0.1.0, you can remove the old `Blockscope.exe.WebView2` folder beside the executable after closing Blockscope.
+Blockscope keeps scan results in memory and creates no browser profile or settings folder. After closing older versions, you can remove any leftover `Blockscope.exe.WebView2` folder beside the executable.
 
 | To | Do this |
 | --- | --- |
@@ -58,4 +58,6 @@ The portable executable is `target\release\blockscope.exe`. For releases, use a 
 
 ## License
 
-Blockscope is [MIT licensed](LICENSE). The bundled Geist Pixel Square font is distributed under the [SIL Open Font License](FONT-LICENSE.txt).
+Starting with **0.2.0**, Blockscope is source-available under the [Blockscope License](LICENSE). Personal use, internal business use, private builds and private modifications are free. You may share the official download link, but you need written permission to redistribute, bundle or sell Blockscope or its modified versions.
+
+Earlier versions released under MIT retain their original terms. Geist Pixel Square is distributed under the [SIL Open Font License](FONT-LICENSE.txt). Libraries and fallback fonts retain their [third-party licenses](THIRD-PARTY-NOTICES.txt). The executable includes these notices under **Licenses**.

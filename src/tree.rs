@@ -1,0 +1,1102 @@
+use crate::Scan;
+use eframe::egui::{
+    self, Align, Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, pos2,
+    text::{LayoutJob, TextFormat, TextWrapping},
+    vec2,
+};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+const PAGE: usize = 200;
+const ROW: f32 = 37.;
+const HEAD: f32 = 38.;
+const INTERVAL: Duration = Duration::from_millis(350);
+const WHITE: Color32 = Color32::WHITE;
+const INK: Color32 = Color32::from_gray(237);
+const MUTED: Color32 = Color32::from_gray(161);
+const LINE: Color32 = Color32::from_gray(48);
+const PANEL: Color32 = Color32::from_gray(10);
+const TRACK: Color32 = Color32::from_gray(36);
+const PALETTE: [u8; 7] = [250, 188, 145, 214, 115, 163, 102];
+
+pub enum Action {
+    Pick,
+    Refresh,
+    Clear,
+    Stop,
+    Explore,
+    Item {
+        parent: usize,
+        slot: usize,
+        name: String,
+        bytes: u64,
+        files: Option<u64>,
+        delete: bool,
+    },
+}
+
+fn number(n: u64) -> String {
+    let mut s = n.to_string();
+    for i in (1..s.len()).rev().skip(2).step_by(3) {
+        s.insert(i, ',');
+    }
+    s
+}
+
+pub(super) fn size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let unit = bytes.ilog(1024) as usize;
+    let suffix = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"][unit];
+    format!(
+        "{:.2} {suffix}",
+        bytes as f64 / (1u64 << (10 * unit)) as f64
+    )
+}
+
+struct Entry {
+    name: String,
+    bytes: u64,
+    folder: Option<usize>,
+    slot: usize,
+    files: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Column {
+    Name,
+    #[default]
+    Size,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Sort {
+    column: Column,
+    ascending: bool,
+}
+
+#[derive(Default)]
+struct Folder {
+    // Preserve the scanner's descending size order for the distribution and its tones.
+    entries: Vec<Entry>,
+    lowercase: Vec<String>,
+    order: Option<Vec<usize>>,
+    error: Option<String>,
+}
+
+impl Folder {
+    fn read(data: &mut Value, sort: Sort, filter: &str) -> Self {
+        let mut folder = Self::default();
+        if let Some(error) = data["error"].as_str() {
+            folder.error = Some(error.to_owned());
+            return folder;
+        }
+        let rows = std::mem::take(data["rows"].as_array_mut().unwrap());
+        folder.entries = rows
+            .into_iter()
+            .map(|mut row| {
+                let Value::String(name) = row[0].take() else {
+                    unreachable!()
+                };
+                Entry {
+                    name,
+                    bytes: row[1].as_u64().unwrap(),
+                    folder: row[2].as_u64().map(|id| id as usize),
+                    slot: row[4].as_u64().unwrap() as usize,
+                    files: row[5].as_u64(),
+                }
+            })
+            .collect();
+        folder.arrange(sort, filter);
+        folder
+    }
+
+    fn arrange(&mut self, sort: Sort, filter: &str) {
+        if filter.is_empty() && sort.column == Column::Size && !sort.ascending {
+            self.order = None;
+            return;
+        }
+        if self.lowercase.is_empty() && (!filter.is_empty() || sort.column == Column::Name) {
+            self.lowercase
+                .extend(self.entries.iter().map(|r| r.name.to_lowercase()));
+        }
+        let order = self.order.get_or_insert_with(Vec::new);
+        order.clear();
+        order.extend(
+            (0..self.entries.len())
+                .filter(|&i| filter.is_empty() || self.lowercase[i].contains(filter)),
+        );
+        if sort.column == Column::Name || sort.ascending {
+            order.sort_unstable_by(|&a, &b| {
+                let cmp = match sort.column {
+                    Column::Name => self.lowercase[a].cmp(&self.lowercase[b]),
+                    Column::Size => self.entries[a].bytes.cmp(&self.entries[b].bytes),
+                };
+                (if sort.ascending { cmp } else { cmp.reverse() }).then(a.cmp(&b))
+            });
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.order.as_ref().map_or(self.entries.len(), Vec::len)
+    }
+
+    fn index(&self, position: usize) -> usize {
+        self.order
+            .as_ref()
+            .map_or(position, |order| order[position])
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Row {
+    Item(usize),
+    More,
+    Empty,
+}
+
+#[derive(Clone, Copy)]
+struct Line {
+    parent: usize,
+    depth: usize,
+    row: Row,
+}
+
+#[derive(Default)]
+pub struct Tree {
+    stats: Value,
+    updated: Option<Instant>,
+    folders: HashMap<usize, Folder>,
+    // An expanded folder owns its own pagination limit, including the root.
+    open: HashMap<usize, usize>,
+    lines: Vec<Line>,
+    sort: Sort,
+    filter: String,
+    footer: String,
+}
+
+impl Tree {
+    pub fn invalidate(&mut self) {
+        self.updated = None;
+    }
+
+    pub fn footer(&self) -> String {
+        self.footer.clone()
+    }
+
+    fn stat(&self, key: &str) -> u64 {
+        self.stats[key].as_u64().unwrap_or_default()
+    }
+
+    fn live(&self) -> bool {
+        self.stats["live"] == true
+    }
+
+    fn refresh(&mut self, scan: &mut Scan) {
+        self.folders.clear();
+        self.stats = scan.view(0);
+        self.open.entry(0).or_insert(PAGE);
+        self.folders.insert(
+            0,
+            Folder::read(&mut self.stats, self.sort, &self.filter.to_lowercase()),
+        );
+        self.rebuild(scan);
+        self.updated = Some(Instant::now());
+    }
+
+    // Flatten only expanded pages. Painting and input then touch only the viewport,
+    // not the entire index, and expanding one row doesn't re-sort its siblings.
+    fn rebuild(&mut self, scan: &mut Scan) {
+        self.lines.clear();
+        let mut path = vec![(0, 0)];
+        while let Some(&(parent, position)) = path.last() {
+            let depth = path.len() - 1;
+            let folder = self
+                .folders
+                .entry(parent)
+                .or_insert_with(|| Folder::read(&mut scan.view(parent), self.sort, ""));
+            let len = folder.len();
+            if position < len.min(self.open[&parent]) {
+                let index = folder.index(position);
+                self.lines.push(Line {
+                    parent,
+                    depth,
+                    row: Row::Item(index),
+                });
+                path.last_mut().unwrap().1 += 1;
+                if let Some(id) = folder.entries[index]
+                    .folder
+                    .filter(|id| self.open.contains_key(id))
+                {
+                    path.push((id, 0));
+                }
+            } else {
+                if position < len {
+                    self.lines.push(Line {
+                        parent,
+                        depth,
+                        row: Row::More,
+                    });
+                } else if len == 0 && depth > 0 && (folder.error.is_some() || !self.live()) {
+                    self.lines.push(Line {
+                        parent,
+                        depth,
+                        row: Row::Empty,
+                    });
+                }
+                path.pop();
+            }
+        }
+        let root = &self.folders[&0];
+        if root.error.is_some() {
+            self.footer.clear();
+            return;
+        }
+        let count = if self.live() {
+            format!(
+                "{} entries indexed · live",
+                number(self.stat("files") + self.stat("dirs"))
+            )
+        } else {
+            format!(
+                "{} of {} entries",
+                number(root.len().min(self.open[&0]) as u64),
+                number(root.len() as u64)
+            )
+        };
+        self.footer = format!(
+            "{count}     {} skipped in scan",
+            number(self.stat("skipped"))
+        );
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, scan: &mut Scan) -> Option<Action> {
+        // Never swap the data under a pointer between press and release. Row ids
+        // below use permanent slots, so keyboard focus follows reordering too.
+        if self.updated.is_none()
+            || (self.live()
+                && self.updated.is_some_and(|t| t.elapsed() >= INTERVAL)
+                && ui.is_enabled()
+                && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()))
+        {
+            self.refresh(scan);
+        }
+        if self.live() {
+            ui.ctx().request_repaint_after(
+                INTERVAL
+                    .saturating_sub(self.updated.unwrap().elapsed())
+                    .max(Duration::from_millis(33)),
+            );
+        }
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .id_salt(("results", self.stat("session"))),
+        );
+        child.set_clip_rect(ui.clip_rect().intersect(rect));
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_viewport(&mut child, |ui, viewport| {
+                let content = ui.max_rect();
+                let visible = viewport.translate(content.min.to_vec2());
+                let width = ui.ctx().screen_rect().width();
+                let narrow = width <= 720.;
+                let font = (width * 0.023).clamp(22., 31.);
+                let summary_height = if narrow { 192. } else { 102. + font * 1.15 };
+                let summary = band(content, content.top(), summary_height);
+                let jump = if summary.intersects(visible) {
+                    self.summary(ui, summary, narrow, font)
+                } else {
+                    None
+                };
+                if jump.is_some() {
+                    self.filter.clear();
+                }
+
+                let toolbar = band(
+                    content,
+                    summary.bottom() + 14.,
+                    if narrow { 109. } else { 63. },
+                );
+                let (action, filtered) = self.toolbar(ui, toolbar, scan, narrow);
+                let header = band(content, toolbar.bottom().max(visible.top()), HEAD);
+                let columns = Columns::new(header, narrow);
+                let sorted = columns.heading(ui, header, &mut self.sort);
+                if sorted || filtered || jump.is_some() {
+                    let filter = self.filter.to_lowercase();
+                    for (&id, folder) in &mut self.folders {
+                        if id == 0 || sorted {
+                            folder.arrange(self.sort, if id == 0 { &filter } else { "" });
+                        }
+                    }
+                    if let Some(id) = jump {
+                        self.open.entry(id).or_insert(PAGE);
+                        let root = &self.folders[&0];
+                        if let Some(pos) = (0..root.len())
+                            .position(|n| root.entries[root.index(n)].folder == Some(id))
+                        {
+                            let limit = (pos + 1).div_ceil(PAGE) * PAGE;
+                            self.open
+                                .entry(0)
+                                .and_modify(|end| *end = (*end).max(limit));
+                        }
+                    }
+                    self.rebuild(scan);
+                }
+                let start = toolbar.bottom() + HEAD;
+                if let Some(id) = jump {
+                    if let Some(index) = self.lines.iter().position(|line| match line.row {
+                        Row::Item(i) if line.parent == 0 => {
+                            self.folders[&0].entries[i].folder == Some(id)
+                        }
+                        _ => false,
+                    }) {
+                        ui.scroll_to_rect(
+                            band(content, start + index as f32 * ROW, ROW),
+                            Some(Align::Center),
+                        );
+                    }
+                }
+                let height = if self.lines.is_empty() {
+                    99.
+                } else {
+                    self.lines.len() as f32 * ROW
+                };
+                ui.set_min_height(start - content.top() + height + 1.);
+                let body = band(content, start, height + 1.);
+                ui.set_clip_rect(ui.clip_rect().intersect(band(
+                    visible,
+                    header.bottom(),
+                    (visible.bottom() - header.bottom()).max(0.),
+                )));
+                panel(ui.painter(), body);
+                if self.lines.is_empty() {
+                    let msg = self.folders[&0].error.as_deref().unwrap_or_else(|| {
+                        if !self.filter.is_empty() {
+                            "No matching entries"
+                        } else if self.live() {
+                            ""
+                        } else {
+                            "This folder is empty"
+                        }
+                    });
+                    text(
+                        ui.painter(),
+                        body.shrink(15.),
+                        Align2::CENTER_CENTER,
+                        msg,
+                        15.,
+                        MUTED,
+                    );
+                    return action;
+                }
+                action.or(self.rows(ui, scan, content, start, &columns))
+            })
+            .inner
+    }
+
+    fn rows(
+        &mut self,
+        ui: &Ui,
+        scan: &mut Scan,
+        content: Rect,
+        start: f32,
+        columns: &Columns,
+    ) -> Option<Action> {
+        let first = ((ui.clip_rect().top() - start) / ROW).floor() as usize;
+        let last = ((ui.clip_rect().bottom() - start) / ROW).ceil() as usize;
+        let total = self.stat("bytes").max(1) as f64;
+        let mut changed = false;
+        let mut selected = None;
+        for n in first..last.min(self.lines.len()) {
+            let rect = band(content, start + n as f32 * ROW, ROW).shrink2(vec2(1., 0.));
+            let Line { parent, depth, row } = self.lines[n];
+            let folder = &self.folders[&parent];
+            match row {
+                Row::Empty => {
+                    ui.painter().rect_filled(rect, 0, Color32::from_gray(6));
+                    text(
+                        ui.painter(),
+                        rect.shrink2(vec2(20., 0.)),
+                        Align2::LEFT_CENTER,
+                        folder.error.as_deref().unwrap_or("Empty folder"),
+                        15.,
+                        MUTED,
+                    );
+                }
+                Row::More => {
+                    if button(ui, rect, ("more", parent), "Show more").clicked() {
+                        *self.open.get_mut(&parent).unwrap() += PAGE;
+                        changed = true;
+                    }
+                }
+                Row::Item(index) => {
+                    let entry = &folder.entries[index];
+                    let id = ui.make_persistent_id(("entry", parent, entry.slot));
+                    let response = ui
+                        .interact(rect, id, Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let expanded = entry.folder.is_some_and(|id| self.open.contains_key(&id));
+                    let delete = ui.is_enabled()
+                        && response.has_focus()
+                        && ui.input(|i| {
+                            i.events.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    egui::Event::Key {
+                                        key: egui::Key::Delete,
+                                        pressed: true,
+                                        repeat: false,
+                                        ..
+                                    }
+                                )
+                            })
+                        });
+                    if response.clicked() || response.secondary_clicked() {
+                        response.request_focus();
+                    }
+                    if delete
+                        || response.secondary_clicked()
+                        || (response.clicked() && entry.folder.is_none())
+                    {
+                        selected = Some(Action::Item {
+                            parent,
+                            slot: entry.slot,
+                            name: entry.name.clone(),
+                            bytes: entry.bytes,
+                            files: entry.files,
+                            delete,
+                        });
+                    } else if response.clicked() {
+                        if let Some(id) = entry.folder {
+                            if expanded {
+                                self.open.remove(&id);
+                            } else {
+                                self.open.insert(id, PAGE);
+                            }
+                            changed = true;
+                        }
+                    }
+                    let share = entry.bytes as f64 / total;
+                    let tone = if parent == 0 && entry.bytes > 0 {
+                        PALETTE[index.min(6)]
+                    } else {
+                        PALETTE[6]
+                    };
+                    columns.entry(ui.painter(), &response, entry, depth, expanded, share, tone);
+                    if response.hovered() {
+                        response.on_hover_text(format!("{} · {}", entry.name, size(entry.bytes)));
+                    }
+                }
+            }
+        }
+        if changed {
+            self.rebuild(scan);
+            ui.ctx().request_repaint();
+        }
+        selected
+    }
+
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        scan: &Scan,
+        narrow: bool,
+    ) -> (Option<Action>, bool) {
+        panel(ui.painter(), rect);
+        let bar = band(rect.shrink2(vec2(18., 0.)), rect.top() + 14., 34.);
+        let busy = self.live() && !scan.stopped;
+        let mut action = None;
+        for (i, (icon, help)) in [
+            (Action::Pick, "New scan — choose a folder or drive"),
+            if busy {
+                (Action::Stop, "Stop scan")
+            } else {
+                (Action::Refresh, "Rescan")
+            },
+            (Action::Clear, "Clear results and return home"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = Rect::from_min_size(bar.min + vec2(i as f32 * 39., 0.), vec2(34., 34.));
+            let response = button(ui, r, help, "").on_hover_text(help);
+            let active = response.hovered() || response.has_focus();
+            if active {
+                ui.painter().rect_filled(r, 0, WHITE);
+            }
+            tool_icon(
+                ui.painter(),
+                r.center(),
+                &icon,
+                if active { Color32::BLACK } else { INK },
+            );
+            if response.clicked() {
+                action = Some(icon);
+            }
+        }
+        let filter = if narrow {
+            bar.translate(vec2(0., 46.))
+        } else {
+            column(bar, bar.right() - 205., 205.)
+        };
+        let right = if narrow {
+            bar.right()
+        } else {
+            filter.left() - 12.
+        };
+        let explore = column(bar, right - 147., 147.);
+        let crumbs = column(bar, bar.left() + 124., explore.left() - bar.left() - 136.);
+        let path = scan.root.to_string_lossy();
+        text(
+            ui.painter(),
+            crumbs,
+            Align2::LEFT_CENTER,
+            path.as_ref(),
+            15.,
+            INK,
+        );
+        let path_hover = ui.interact(crumbs, ui.id().with("path"), Sense::hover());
+        if path_hover.hovered() {
+            path_hover.on_hover_text(path.as_ref());
+        }
+        if button(ui, explore, "explore", "Open in Explorer").clicked() {
+            action = Some(Action::Explore);
+        }
+        ui.painter().rect_filled(filter, 0, Color32::BLACK);
+        let mut edit = filter;
+        let mut cleared = false;
+        if !self.filter.is_empty() {
+            edit.max.x -= 24.;
+            let clear = column(filter, edit.right() - 4., 26.);
+            let x = ui
+                .interact(clear, ui.id().with("clear filter"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            text(
+                ui.painter(),
+                clear,
+                Align2::CENTER_CENTER,
+                "×",
+                18.,
+                if x.hovered() { WHITE } else { MUTED },
+            );
+            if x.clicked() {
+                self.filter.clear();
+                cleared = true;
+            }
+        }
+        let response = ui.put(
+            edit,
+            egui::TextEdit::singleline(&mut self.filter)
+                .id(ui.id().with("filter"))
+                .frame(false)
+                .font(FontId::proportional(15.))
+                .text_color(INK)
+                .hint_text("Filter this folder")
+                .margin(egui::Margin::symmetric(10, 0))
+                .vertical_align(Align::Center)
+                .min_size(edit.size())
+                .desired_width(edit.width()),
+        );
+        border(
+            ui.painter(),
+            filter,
+            if response.has_focus() { WHITE } else { LINE },
+        );
+        (action, response.changed() || cleared)
+    }
+
+    fn summary(&self, ui: &Ui, rect: Rect, narrow: bool, font: f32) -> Option<usize> {
+        let p = ui.painter();
+        panel(p, rect);
+        let ms = self.stat("ms");
+        let values = if self.folders[&0].error.is_some() {
+            std::array::from_fn(|_| "—".to_owned())
+        } else {
+            [
+                size(self.stat("bytes")),
+                number(self.stat("files")),
+                number(self.stat("dirs")),
+                if ms < 1000 {
+                    format!("{ms} ms")
+                } else {
+                    format!("{:.2} s", ms as f64 / 1000.)
+                },
+            ]
+        };
+        for (i, (title, value)) in ["LOGICAL SIZE", "FILES", "FOLDERS", "SCAN TIME"]
+            .into_iter()
+            .zip(values)
+            .enumerate()
+        {
+            let unit = rect.width() / 4.5;
+            let (x, y, w, pad) = if narrow {
+                let w = rect.width() / 2.;
+                ((i % 2) as f32 * w, (i / 2) as f32 * 75., w, 15.)
+            } else if i == 0 {
+                (0., 0., 1.5 * unit, 24.)
+            } else {
+                ((i as f32 + 0.5) * unit, 0., unit, 24.)
+            };
+            let cell = Rect::from_min_size(rect.min + vec2(x, y + 16.), vec2(w, 24. + font * 1.15));
+            if x > 0. {
+                p.line_segment(
+                    [cell.left_top(), cell.left_bottom()],
+                    Stroke::new(1_f32, LINE),
+                );
+            }
+            let cell = cell.shrink2(vec2(pad, 0.));
+            label(
+                p,
+                band(cell, cell.top(), 18.),
+                Align2::LEFT_CENTER,
+                title,
+                MUTED,
+            );
+            text(
+                p,
+                band(cell, cell.top() + 24., font * 1.15),
+                Align2::LEFT_CENTER,
+                value,
+                font,
+                if i == 0 { WHITE } else { INK },
+            );
+        }
+        let map = band(rect.shrink2(vec2(20., 0.)), rect.bottom() - 42., 26.);
+        let clipped = p.with_clip_rect(map);
+        let total = self.stat("bytes");
+        if total == 0 {
+            let mut x = map.left();
+            while x < map.right() + map.height() {
+                clipped.line_segment(
+                    [pos2(x, map.top()), pos2(x - map.height(), map.bottom())],
+                    Stroke::new(1_f32, Color32::from_gray(41)),
+                );
+                x += 8.5;
+            }
+        }
+        let entries = &self.folders[&0].entries;
+        let mut consumed = 0;
+        let mut target = None;
+        for (i, shade) in PALETTE.into_iter().enumerate() {
+            if consumed >= total {
+                break;
+            }
+            let (name, bytes, folder, slot) = if i == 6 {
+                ("Other", total - consumed, None, usize::MAX)
+            } else {
+                let entry = &entries[i];
+                (entry.name.as_str(), entry.bytes, entry.folder, entry.slot)
+            };
+            let left = map.left() + map.width() * (consumed as f64 / total as f64) as f32;
+            consumed += bytes;
+            let end = map.left() + map.width() * (consumed as f64 / total as f64) as f32;
+            let segment = column(map, left, end - left);
+            let sense = if folder.is_some() {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let response = ui.interact(segment, ui.id().with(("segment", slot)), sense);
+            let hover = response.hovered();
+            let color = if hover {
+                (shade as f32 * 1.2) as u8
+            } else {
+                shade
+            };
+            if end > left + 2. {
+                clipped.rect_filled(
+                    column(map, left, end - left - 2.),
+                    0,
+                    Color32::from_gray(color),
+                );
+            }
+            if hover || response.has_focus() {
+                let at = response.hover_pos().unwrap_or_else(|| segment.center_top());
+                map_tip(ui, at, name, bytes);
+            }
+            if folder.is_some() && response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                target = folder;
+            }
+        }
+        if self.live() {
+            let phase = ui.input(|i| (i.time * 0.5).fract() as f32);
+            let x = map.left() + map.width() * (1.4 * phase - 0.2);
+            let step = map.width() * 0.15 / 24.;
+            for i in -24i32..24 {
+                let alpha = 114 - (i.abs() * 114 / 24) as u8;
+                clipped.rect_filled(
+                    column(map, x + i as f32 * step, step),
+                    0,
+                    Color32::from_white_alpha(alpha),
+                );
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        target
+    }
+}
+
+struct Columns {
+    name: Rect,
+    track: Option<Rect>,
+    share: Rect,
+    size: Rect,
+    files: Rect,
+}
+
+impl Columns {
+    fn new(header: Rect, narrow: bool) -> Self {
+        let (pad, gap, count, bytes, percent) = if narrow {
+            (10., 6., 58., 87., 60.)
+        } else {
+            (20., 12., 90., 115., 82.)
+        };
+        let files = column(header, header.right() - pad - count, count);
+        let size = column(header, files.left() - gap - bytes, bytes);
+        let share = column(header, size.left() - gap - percent, percent);
+        let left = header.left() + pad;
+        let available = share.left() - gap - left;
+        let track = (!narrow).then(|| {
+            let w = (available - gap) / 2.7;
+            column(header, share.left() - gap - w, w)
+        });
+        let name = column(
+            header,
+            left,
+            track.map_or(available, |r| r.left() - gap - left),
+        );
+        Self {
+            name,
+            track,
+            share,
+            size,
+            files,
+        }
+    }
+
+    fn heading(&self, ui: &Ui, rect: Rect, sort: &mut Sort) -> bool {
+        let p = ui.painter();
+        p.rect_filled(rect, 0, Color32::from_gray(23));
+        let mut changed = false;
+        for (r, col, title, align) in [
+            (self.name, Column::Name, "NAME", Align2::LEFT_CENTER),
+            (self.size, Column::Size, "SIZE", Align2::RIGHT_CENTER),
+        ] {
+            let response = ui
+                .interact(r, ui.id().with(title), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if response.clicked() {
+                sort.ascending = if sort.column == col {
+                    !sort.ascending
+                } else {
+                    col == Column::Name
+                };
+                sort.column = col;
+                changed = true;
+            }
+            let suffix = if sort.column != col {
+                ""
+            } else if sort.ascending {
+                " ↑"
+            } else {
+                " ↓"
+            };
+            label(
+                p,
+                r,
+                align,
+                &format!("{title}{suffix}"),
+                if response.hovered() || response.has_focus() {
+                    WHITE
+                } else {
+                    MUTED
+                },
+            );
+        }
+        if let Some(r) = self.track {
+            label(p, r, Align2::LEFT_CENTER, "DISTRIBUTION", MUTED);
+        }
+        label(p, self.share, Align2::RIGHT_CENTER, "SHARE", MUTED);
+        label(p, self.files, Align2::RIGHT_CENTER, "FILES", MUTED);
+        changed
+    }
+
+    fn entry(
+        &self,
+        p: &Painter,
+        response: &egui::Response,
+        entry: &Entry,
+        depth: usize,
+        expanded: bool,
+        share: f64,
+        tone: u8,
+    ) {
+        let r = response.rect;
+        let hover = response.hovered();
+        let bg = if hover {
+            32
+        } else if expanded {
+            25
+        } else if depth > 0 {
+            6
+        } else {
+            10
+        };
+        p.rect_filled(r, 0, Color32::from_gray(bg));
+        p.line_segment([r.left_top(), r.right_top()], Stroke::new(1_f32, TRACK));
+        if response.has_focus() {
+            border(p, r, WHITE);
+        }
+        let ink = if hover { WHITE } else { INK };
+        let y = r.center().y;
+        let indent = (depth as f32 * 20.).min(self.name.width() * 0.4);
+        let mut x = self.name.left() + 6.;
+        while x < self.name.left() + indent {
+            p.line_segment(
+                [pos2(x, r.top()), pos2(x, r.bottom())],
+                Stroke::new(1_f32, LINE),
+            );
+            x += 20.;
+        }
+        let origin = pos2(self.name.left() + indent, y);
+        let icon = origin + vec2(24., -8.);
+        if entry.folder.is_some() {
+            if expanded {
+                path(p, origin, WHITE, &[(2., -2.), (6., 2.), (10., -2.)]);
+            } else {
+                path(p, origin, MUTED, &[(4., -4.), (8., 0.), (4., 4.)]);
+            }
+            path(
+                p,
+                icon,
+                INK,
+                &[
+                    (1., 14.),
+                    (1., 2.),
+                    (7., 2.),
+                    (9., 5.),
+                    (17., 5.),
+                    (17., 14.),
+                    (1., 14.),
+                ],
+            );
+            path(p, icon, INK, &[(1., 6.), (17., 6.)]);
+        } else {
+            path(
+                p,
+                icon,
+                MUTED,
+                &[
+                    (4., 1.),
+                    (10., 1.),
+                    (14., 5.),
+                    (14., 15.),
+                    (4., 15.),
+                    (4., 1.),
+                ],
+            );
+            path(p, icon, MUTED, &[(10., 1.), (10., 6.), (14., 6.)]);
+        }
+        let name_x = origin.x + 53.;
+        text(
+            p,
+            column(r, name_x, self.name.right() - name_x),
+            Align2::LEFT_CENTER,
+            &entry.name,
+            15.,
+            ink,
+        );
+        if let Some(track) = self.track {
+            let bar = band(track, y - 6., 12.);
+            p.rect_filled(bar, 0, TRACK);
+            let end = bar.left() + bar.width() * share.min(1.) as f32;
+            let mut x = bar.left();
+            while x < end {
+                p.rect_filled(
+                    column(bar, x, (end - x).min(5.)),
+                    0,
+                    Color32::from_gray(tone),
+                );
+                x += 7.;
+            }
+        }
+        let percent = if share > 0. && share < 0.001 {
+            "<0.1%".to_owned()
+        } else {
+            format!("{:.1}%", 100. * share)
+        };
+        let values = [
+            (self.share, percent, ink),
+            (self.size, size(entry.bytes), ink),
+            (
+                self.files,
+                entry.files.map(number).unwrap_or_else(|| "—".to_owned()),
+                MUTED,
+            ),
+        ];
+        for (cell, value, color) in values {
+            text(
+                p,
+                band(cell, r.top(), ROW),
+                Align2::RIGHT_CENTER,
+                value,
+                15.,
+                color,
+            );
+        }
+    }
+}
+
+fn column(rect: Rect, x: f32, width: f32) -> Rect {
+    Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()))
+}
+
+fn band(rect: Rect, y: f32, height: f32) -> Rect {
+    Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), height))
+}
+
+fn border(p: &Painter, rect: Rect, color: Color32) {
+    p.rect_stroke(rect, 0, Stroke::new(1_f32, color), StrokeKind::Inside);
+}
+
+fn panel(p: &Painter, rect: Rect) {
+    p.rect_filled(rect, 0, PANEL);
+    border(p, rect, LINE);
+}
+
+fn text(
+    p: &Painter,
+    rect: Rect,
+    align: Align2,
+    value: impl Into<String>,
+    font: f32,
+    color: Color32,
+) {
+    let job = LayoutJob::simple_singleline(value.into(), FontId::proportional(font), color);
+    paint_job(p, rect, align, job);
+}
+
+fn label(p: &Painter, rect: Rect, align: Align2, value: &str, color: Color32) {
+    let mut format = TextFormat::simple(FontId::proportional(14.), color);
+    format.extra_letter_spacing = 1.;
+    paint_job(
+        p,
+        rect,
+        align,
+        LayoutJob::single_section(value.to_owned(), format),
+    );
+}
+
+fn paint_job(p: &Painter, rect: Rect, align: Align2, mut job: LayoutJob) {
+    if rect.width() <= 0. {
+        return;
+    }
+    job.wrap = TextWrapping::truncate_at_width(rect.width());
+    let galley = p.layout_job(job);
+    let pos = align.align_size_within_rect(galley.size(), rect).min;
+    p.galley(pos, galley, INK);
+}
+
+fn button(ui: &Ui, rect: Rect, id: impl std::hash::Hash, title: &str) -> egui::Response {
+    let response = ui
+        .interact(rect, ui.make_persistent_id(id), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let active = response.hovered() || response.has_focus();
+    border(ui.painter(), rect, if active { WHITE } else { LINE });
+    if !title.is_empty() {
+        text(
+            ui.painter(),
+            rect,
+            Align2::CENTER_CENTER,
+            title,
+            15.,
+            if active { WHITE } else { INK },
+        );
+    }
+    response
+}
+
+fn path(p: &Painter, origin: Pos2, color: Color32, points: &[(f32, f32)]) {
+    p.add(egui::Shape::line(
+        points.iter().map(|&(x, y)| origin + vec2(x, y)).collect(),
+        Stroke::new(1.4_f32, color),
+    ));
+}
+
+fn tool_icon(p: &Painter, center: Pos2, action: &Action, color: Color32) {
+    let origin = center - vec2(10., 10.);
+    let draw = |points: &[(f32, f32)]| path(p, origin, color, points);
+    match action {
+        Action::Pick => {
+            draw(&[
+                (1., 17.),
+                (1., 4.),
+                (8., 4.),
+                (10., 7.),
+                (19., 7.),
+                (19., 17.),
+                (1., 17.),
+            ]);
+            draw(&[(10., 9.), (10., 15.)]);
+            draw(&[(7., 12.), (13., 12.)]);
+        }
+        Action::Refresh => {
+            let arc = (0..=24)
+                .map(|i| {
+                    let a = -0.28 - i as f32 * 5.56 / 24.;
+                    center + vec2(a.cos(), a.sin()) * 7.
+                })
+                .collect();
+            p.add(egui::Shape::line(arc, Stroke::new(1.5_f32, color)));
+            draw(&[(17., 2.), (17., 8.), (11., 8.)]);
+        }
+        Action::Clear => draw(&[
+            (3., 9.),
+            (10., 3.),
+            (17., 9.),
+            (17., 17.),
+            (12., 17.),
+            (12., 12.),
+            (8., 12.),
+            (8., 17.),
+            (3., 17.),
+            (3., 9.),
+        ]),
+        Action::Stop => draw(&[(4., 4.), (16., 4.), (16., 16.), (4., 16.), (4., 4.)]),
+        _ => unreachable!(),
+    }
+}
+
+fn map_tip(ui: &Ui, at: Pos2, name: &str, bytes: u64) {
+    let screen = ui.ctx().screen_rect().shrink(6.);
+    let p = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        ui.id().with("distribution tooltip"),
+    ));
+    let font = FontId::proportional(14.);
+    let mut job = LayoutJob::simple(
+        name.to_owned(),
+        font.clone(),
+        WHITE,
+        320f32.min(screen.width() * 0.9),
+    );
+    job.append(&size(bytes), 10., TextFormat::simple(font, MUTED));
+    let galley = p.layout_job(job);
+    let extent = galley.size() + vec2(20., 14.);
+    let x = (at.x - extent.x / 2.).clamp(screen.left(), screen.right() - extent.x);
+    let mut y = at.y - extent.y - 12.;
+    if y < 55. {
+        y = at.y + 18.;
+    }
+    let rect = Rect::from_min_size(pos2(x, y), extent);
+    p.rect_filled(rect, 0, Color32::from_gray(17));
+    border(&p, rect, Color32::from_gray(85));
+    p.galley(rect.min + vec2(10., 7.), galley, WHITE);
+}
