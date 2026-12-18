@@ -2,14 +2,12 @@ use clipboard_win::{Clipboard, Setter, formats, raw};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::windows::{ffi::OsStrExt, fs::MetadataExt},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::null_mut,
-    sync::LazyLock,
 };
 use windows_sys::Win32::{
     Storage::FileSystem::MoveFileW,
-    System::Com::CoTaskMemFree,
     UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
 };
 
@@ -17,152 +15,119 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-// Keep the known folders themselves and their ancestors intact, including redirected folders.
-fn personal_folders() -> &'static [PathBuf] {
-    static DIRS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
-        [
-            FOLDERID_Desktop,
-            FOLDERID_Documents,
-            FOLDERID_Downloads,
-            FOLDERID_Music,
-            FOLDERID_Pictures,
-            FOLDERID_Videos,
-        ]
-        .iter()
-        .filter_map(|id| {
-            let mut p = null_mut();
-            // The shell allocates a terminated UTF-16 path, owned by the caller.
-            unsafe {
-                if SHGetKnownFolderPath(id, 0, null_mut(), &mut p) < 0 {
-                    return None;
-                }
-                let mut path = 0;
-                while *p.add(path) != 0 {
-                    path += 1;
-                }
-                let name = String::from_utf16(std::slice::from_raw_parts(p, path));
-                CoTaskMemFree(p.cast());
-                let dir = PathBuf::from(name.ok()?);
-                dir.canonicalize().ok()
-            }
-        })
-        .collect()
-    });
-    &DIRS
-}
 fn plain(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
 }
-fn sensitive(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
+// Compare canonical paths, not arbitrary component names or Explorer attributes.
+fn critical_location(local: &Path, windows: &Path, profile: &Path) -> Option<&'static str> {
+    const SYSTEM: &str = "Protected system location";
+    if local.parent().is_none() {
+        return Some("Drive root");
+    }
+    if local.starts_with(windows) || windows.starts_with(local) {
+        return Some(SYSTEM);
+    }
+    if profile.starts_with(local) {
+        return Some("Protected user profile");
+    }
+    let mut parts = local.iter().skip(2);
+    let top = parts.next()?.to_str()?.to_ascii_lowercase();
+    let second = parts.next();
+    let third = parts.next();
+    let fourth = parts.next();
+    match top.as_str() {
+        // Volume infrastructure is protected only at the root of a drive.
+        "boot"
+        | "efi"
+        | "recovery"
+        | "system volume information"
+        | "$recycle.bin"
+        | "bootmgr"
+        | "bootmgr.efi"
+        | "bootsect.bak"
+        | "boot.ini"
+        | "ntldr"
+        | "ntdetect.com"
+        | "pagefile.sys"
+        | "hiberfil.sys"
+        | "swapfile.sys" => return Some(SYSTEM),
         "windows"
-            | "program files"
-            | "program files (x86)"
-            | "programdata"
-            | "appdata"
-            | "boot"
-            | "efi"
-            | "recovery"
-            | "system volume information"
-            | "$recycle.bin"
-            | "ntuser.dat"
-            | "desktop.ini"
-            | "bootmgr"
-            | "pagefile.sys"
-            | "hiberfil.sys"
-            | "swapfile.sys"
-            | "windowsapps"
-            | "system32"
-            | "documents and settings"
-            | "config.msi"
-            | "perflogs"
-            | "msocache"
-            | "bootmgr.efi"
-            | "bootsect.bak"
-            | "boot.ini"
-            | "ntldr"
-            | "ntdetect.com"
-            | "system.sav"
-            | "$windows.~bt"
-            | "$windows.~ws"
-            | "windows.old"
-            | "wprestore"
-            | "wpsystem"
-            | "msixvc"
-            | "program files (arm)"
-    )
+            if local
+                .ancestors()
+                .find(|p| p.components().count() == 3)
+                .is_some_and(|dir| {
+                    dir.join(r"System32\config\SYSTEM")
+                        .try_exists()
+                        .unwrap_or(true)
+                }) =>
+        {
+            return Some(SYSTEM);
+        }
+        "users" if third.is_none() => return Some("Protected user profile"),
+        "users" if third.is_some_and(|s| s.eq_ignore_ascii_case("ntuser.dat")) => {
+            return Some(SYSTEM);
+        }
+        "users" if fourth.is_none() && third.is_some_and(|s| s.eq_ignore_ascii_case("AppData")) => {
+            return Some("Protected profile root");
+        }
+        "program files" | "program files (x86)" | "program files (arm)" | "programdata"
+            if second.is_none() =>
+        {
+            return Some(SYSTEM);
+        }
+        _ => {}
+    }
+    if let Ok(rel) = local.strip_prefix(profile) {
+        let hive = Path::new(r"AppData\Local\Microsoft\Windows\UsrClass.dat");
+        if rel.as_os_str().eq_ignore_ascii_case("NTUSER.DAT") || hive.starts_with(rel) {
+            return Some(SYSTEM);
+        }
+    }
+    None
 }
+
 fn protected_reason(item: &Path) -> Option<&'static str> {
     const UNSAFE: &str = "Cannot verify this location";
-    const SYSTEM: &str = "Protected system location";
-    const PROFILE: &str = "Protected user folder";
     let Ok(path) = item.canonicalize() else {
         return Some(UNSAFE);
     };
     let local = plain(&path);
     if local != item
-        || !matches!(local.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+        || !matches!(local.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
     {
         return Some(UNSAFE);
     }
-    if local.parent().is_none() {
-        return Some("Drive root");
-    }
-    if personal_folders().iter().any(|dir| dir.starts_with(&path)) {
-        return Some(PROFILE);
-    }
-    let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
+    let resolve = |key: &str| {
+        std::env::var_os(key)
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map(|p| plain(&p))
+    };
+    let (Some(windows), Some(profile)) = (resolve("SystemRoot"), resolve("USERPROFILE")) else {
         return Some(UNSAFE);
     };
-    if exe.starts_with(&path) {
-        return Some("Contains the running application");
+    if let Some(reason) = critical_location(&local, &windows, &profile) {
+        return Some(reason);
     }
-    // Also cover installations and user profiles on non-default volumes.
+    // These containers are structural, but applications and caches inside them are not.
     for key in [
-        "SystemRoot",
         "ProgramFiles",
         "ProgramFiles(x86)",
         "ProgramData",
         "APPDATA",
         "LOCALAPPDATA",
     ] {
-        if let Some(dir) = std::env::var_os(key).and_then(|p| fs::canonicalize(p).ok()) {
-            if path.starts_with(&dir) || dir.starts_with(&path) {
-                return Some(SYSTEM);
+        if let Some(base) = resolve(key) {
+            if base.starts_with(&local) {
+                return Some("Protected container root");
             }
         }
     }
-    let Some(profile) = std::env::var_os("USERPROFILE").and_then(|p| fs::canonicalize(p).ok())
-    else {
+    let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
         return Some(UNSAFE);
     };
-    if profile.starts_with(&path) {
-        return Some(PROFILE);
-    }
-    let in_profile = path.starts_with(&profile);
-    for part in local.ancestors().take_while(|p| p.parent().is_some()) {
-        let Some(name) = part.file_name().and_then(|n| n.to_str()) else {
-            return Some(UNSAFE);
-        };
-        if sensitive(name) {
-            return Some(SYSTEM);
-        }
-        if name.eq_ignore_ascii_case("Users") && part.components().count() == 3 && !in_profile {
-            return Some(PROFILE);
-        }
-        let Ok(meta) = fs::symlink_metadata(part) else {
-            return Some(UNSAFE);
-        };
-        let flags = meta.file_attributes();
-        if flags & (0x400 | 4) != 0 {
-            return Some(SYSTEM);
-        }
-        // Explorer uses the read-only bit on normal customized directories too.
-        if flags & 2 != 0 || (!meta.is_dir() && flags & 1 != 0) {
-            return Some("Hidden or read-only item");
-        }
+    if exe.starts_with(&path) {
+        return Some("Contains the running application");
     }
     None
 }
@@ -178,7 +143,6 @@ fn valid_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
-        && !sensitive(name)
         && !matches!(
             stem.as_str(),
             "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
@@ -273,10 +237,52 @@ mod tests {
             let dir = PathBuf::from(std::env::var_os(name).unwrap());
             assert!(protected_reason(&dir).is_some(), "{dir:?}");
         }
-        for dir in personal_folders() {
-            assert!(protected_reason(&plain(dir)).is_some())
-        }
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        assert!(protected_reason(&windows.join("System32")).is_some());
+        assert!(protected_reason(&windows.join(r"System32\kernel32.dll")).is_some());
         assert!(protected_reason(&std::env::current_exe().unwrap()).is_some());
+    }
+    #[test]
+    fn checks_critical_paths_not_matching_names() {
+        let check = |s: &str| {
+            critical_location(
+                Path::new(s),
+                Path::new(r"C:\Windows"),
+                Path::new(r"C:\Users\Alice"),
+            )
+        };
+        for path in [
+            r"C:\Windows\System32",
+            r"C:\EFI\Microsoft\Boot",
+            r"D:\Boot\BCD",
+            r"C:\Users\Alice\NTUSER.DAT",
+            r"C:\Users",
+            r"C:\Users\Alice",
+            r"C:\pagefile.sys",
+        ] {
+            assert!(check(path).is_some(), "{path}");
+        }
+        for path in [
+            r"C:\Program Files\Games",
+            r"C:\ProgramData\Example\cache",
+            r"C:\Users\Alice\AppData\Local\Temp",
+            r"C:\Users\Alice\Downloads",
+            r"D:\Projects\Windows\System32",
+            r"D:\Backups\Boot",
+            r"C:\WindowsTools",
+        ] {
+            assert_eq!(check(path), None, "{path}");
+        }
+    }
+    #[test]
+    fn ordinary_nested_folders_are_editable() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(r"Windows\System32\AppData");
+        fs::create_dir_all(&parent).unwrap();
+        let parent = plain(&parent.canonicalize().unwrap());
+        assert_eq!(protected_reason(&parent), None);
+        action("rename", &parent, "Recovery").unwrap();
+        assert!(parent.with_file_name("Recovery").is_dir());
     }
     #[test]
     fn rename_cannot_escape_or_use_device_names() {
@@ -291,7 +297,6 @@ mod tests {
             "aux.",
             "a:b",
             "name ",
-            "Desktop.ini",
         ] {
             assert!(!valid_name(name), "{name}");
         }

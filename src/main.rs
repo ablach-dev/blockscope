@@ -17,7 +17,7 @@ use tao::{
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Icon, ResizeDirection, WindowBuilder},
 };
-use wry::WebViewBuilder;
+use wry::{WebContext, WebViewBuilder};
 
 struct Scan {
     started: Instant,
@@ -126,9 +126,16 @@ fn main() -> wry::Result<()> {
             "FONT_DATA",
             &STANDARD.encode(include_bytes!("../pixel.woff2")),
         )
+        .replace("APP_VERSION", env!("CARGO_PKG_VERSION"))
         .replace("FONT_LICENSE", include_str!("../FONT-LICENSE.txt"));
     let initial_navigation = std::cell::Cell::new(true);
-    let view = WebViewBuilder::new()
+    let profile = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Blockscope")
+        .join("WebView2");
+    let mut context = WebContext::new(Some(profile));
+    let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_html(html)
         .with_navigation_handler(move |_| initial_navigation.replace(false))
         .with_background_color((0, 0, 0, 255))

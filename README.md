@@ -16,6 +16,8 @@ Download the single executable and run it from a folder you can write to. No ins
 
 Nothing is scanned on startup. Click **Select location** and choose a folder or drive. Results appear as the scanner finds entries.
 
+WebView2 stores its local profile in `%LOCALAPPDATA%\Blockscope\WebView2`, not beside the executable. If you upgraded from 0.1.0, you can remove the old `Blockscope.exe.WebView2` folder after closing Blockscope.
+
 | To | Do this |
 | --- | --- |
 | Find the largest items | Sort by **Size**, or click a segment in the distribution bar. |
@@ -32,7 +34,7 @@ Sizes are logical file lengths, not allocated disk space. Shares are relative to
 
 **Delete** asks for confirmation and sends the item to the Windows Recycle Bin. There is no permanent-delete fallback. Deleting a folder includes everything inside it, even if the scan is still running. Renaming or recycling an item starts a fresh scan.
 
-Blockscope restricts changes to ordinary local items. Drive roots, system locations, profile roots, known personal folder roots and the running application are protected. The context menu explains when an action is unavailable. Windows permissions still apply.
+Right-click a file or folder and choose **Delete**, or focus the row and press **Del**. Blockscope protects the Windows installation, boot and recovery data, drive and profile roots, core application container roots and the running executable. Ordinary items inside AppData, ProgramData and Program Files are not blocked just because of their location. Removing application files can still break the affected app. Windows permissions and Recycle Bin restrictions apply.
 
 ## Updates and privacy
 
