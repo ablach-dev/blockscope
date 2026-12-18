@@ -6,7 +6,7 @@ license = "MIT"
 
 [dependencies]
 clipboard-win = "5"
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 semver = "1"
 sha2 = "0.10"
 tempfile = "3"

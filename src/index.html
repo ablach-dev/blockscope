@@ -205,11 +205,14 @@
       width: 100%;
       margin: 10px 0 18px;
     }
+    .wordmark {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
     #version {
       font-size: 13px;
       color: var(--muted);
-      margin-left: -4px;
-      padding-top: 4px;
     }
     h1 {
       font-size: 23px;
@@ -620,6 +623,71 @@
       background: var(--panel);
       border: 1px solid var(--line);
     }
+    #update {
+      width: min(444px, 90vw);
+      padding: 0;
+      color: var(--ink);
+      box-shadow: 0 18px 75px #000b;
+    }
+    #update::backdrop {
+      background: #000a;
+    }
+    #update .caption {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      border-bottom: 1px solid var(--line);
+      padding: 13px 20px;
+      background: #101010;
+    }
+    #update .caption svg {
+      fill: white;
+      width: 17px;
+      height: 17px;
+    }
+    #update h2 {
+      font-weight: 400;
+      font-size: 25px;
+      margin: 24px 22px 10px;
+    }
+    #update p {
+      margin: 0 22px;
+      color: #bbb;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+    #updateActions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 22px;
+    }
+    #install {
+      background: white;
+      color: black;
+    }
+    #install:hover {
+      background: #ddd;
+    }
+    #updateProgress {
+      height: 4px;
+      overflow: hidden;
+      background: #252525;
+      margin: 22px;
+    }
+    #updateProgress:after {
+      content: "";
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: linear-gradient(
+        90deg,
+        transparent 30%,
+        white 50%,
+        transparent 70%
+      );
+      animation: sweep 1.4s linear infinite;
+    }
     dialog pre {
       white-space: pre-wrap;
       font: 15px/1.5 monospace;
@@ -637,8 +705,10 @@
         d="M0 0h16v16H0zm20 0h16v7H20zm0 11h16v5H20zM0 20h7v16H0zm11 0h5v16h-5zm9 0h16v16H20z"
       />
     </svg>
-    <h1>Blockscope</h1>
-    <span id="version">vAPP_VERSION</span>
+    <div class="wordmark">
+      <h1>Blockscope</h1>
+      <span id="version">vAPP_VERSION</span>
+    </div>
     <div id="status" role="status">Idle</div>
     <div id="controls">
       <button id="minimize" aria-label="Minimize" title="Minimize">
@@ -761,6 +831,25 @@
     <hr />
     <button data-action="properties">Properties</button>
   </div>
+  <dialog
+    id="update"
+    aria-labelledby="updateTitle"
+    aria-describedby="updateMessage"
+  >
+    <div class="caption">Blockscope <small>Update</small></div>
+    <h2 id="updateTitle" aria-live="polite">Update available</h2>
+    <p id="updateMessage"></p>
+    <div
+      id="updateProgress"
+      role="progressbar"
+      aria-label="Downloading update"
+      hidden
+    ></div>
+    <div id="updateActions">
+      <button id="later" autofocus>Not now</button>
+      <button id="install">Download and install</button>
+    </div>
+  </dialog>
   <dialog id="properties">
     <h2>Properties</h2>
     <p id="detailsPath"></p>
@@ -1450,5 +1539,49 @@
         fail(e);
       }
     };
+    async function checkUpdate() {
+      const version = await api("checkUpdate");
+      if (!version) return;
+      const dialog = $("update");
+      dialog
+        .querySelector(".caption")
+        .prepend(document.querySelector("header > svg").cloneNode(true));
+      $("updateMessage").textContent =
+        `Blockscope ${version} is available. Install it for the next launch without closing your current scan.`;
+      $("later").onclick = () => dialog.close();
+      $("install").onclick = async () => {
+        $("updateActions").hidden = true;
+        $("updateProgress").hidden = false;
+        $("updateTitle").textContent = `Updating to v${version}`;
+        $("updateMessage").textContent =
+          "Downloading and verifying the update…";
+        try {
+          const result = await api("installUpdate");
+          $("updateTitle").textContent = result.title;
+          $("updateMessage").textContent = result.message;
+        } catch (error) {
+          $("updateTitle").textContent = "Update failed";
+          $("updateMessage").textContent = error.message;
+        }
+        $("updateProgress").hidden = true;
+        $("install").hidden = true;
+        $("later").textContent = "Done";
+        $("updateActions").hidden = false;
+        $("later").focus();
+      };
+      dialog.oncancel = (e) => {
+        if (!$("updateProgress").hidden) e.preventDefault();
+      };
+      while (document.querySelector("dialog[open]")) {
+        await new Promise((resolve) =>
+          document
+            .querySelector("dialog[open]")
+            .addEventListener("close", resolve, { once: true }),
+        );
+      }
+      closeMenu();
+      dialog.showModal();
+    }
+    checkUpdate();
   </script>
 </html>

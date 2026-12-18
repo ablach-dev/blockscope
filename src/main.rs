@@ -11,13 +11,18 @@ use std::{
     thread,
     time::Instant,
 };
+use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Icon, ResizeDirection, WindowBuilder},
 };
-use wry::{WebContext, WebViewBuilder};
+use windows_sys::Win32::{
+    Foundation::CloseHandle,
+    System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+};
+use wry::{WebContext, WebViewBuilder, WebViewExtWindows};
 
 struct Scan {
     started: Instant,
@@ -106,12 +111,12 @@ fn app_icon() -> Icon {
 
 enum AppEvent {
     Request((u64, String, String)),
-    Available(update::Release),
-    Downloaded(std::io::Result<tempfile::NamedTempFile>),
+    Checked(u64, Option<update::Release>),
+    Downloaded(u64, std::io::Result<tempfile::NamedTempFile>),
 }
 
 fn main() -> wry::Result<()> {
-    let events = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    let mut events = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = events.create_proxy();
     let window = WindowBuilder::new()
         .with_title("Blockscope")
@@ -129,12 +134,8 @@ fn main() -> wry::Result<()> {
         .replace("APP_VERSION", env!("CARGO_PKG_VERSION"))
         .replace("FONT_LICENSE", include_str!("../FONT-LICENSE.txt"));
     let initial_navigation = std::cell::Cell::new(true);
-    let profile = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Blockscope")
-        .join("WebView2");
-    let mut context = WebContext::new(Some(profile));
+    let profile = tempfile::Builder::new().prefix("Blockscope-").tempdir()?;
+    let mut context = WebContext::new(Some(profile.path().to_owned()));
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_html(html)
         .with_navigation_handler(move |_| initial_navigation.replace(false))
@@ -146,15 +147,19 @@ fn main() -> wry::Result<()> {
         })
         .build(&window)?;
     let updates = events.create_proxy();
-    let check = updates.clone();
-    thread::spawn(move || {
-        if let Some(release) = update::Release::latest() {
-            let _ = check.send_event(AppEvent::Available(release));
-        }
-    });
+    let mut available: Option<update::Release> = None;
     let mut scan: Option<Scan> = None;
     let mut maximized = false;
-    events.run(move |event, _, flow| {
+    // WebView2 keeps its profile locked until the browser process exits.
+    let mut pid = 0;
+    let browser = unsafe {
+        view.webview()
+            .BrowserProcessId(&mut pid)
+            .ok()
+            .map(|_| OpenProcess(PROCESS_SYNCHRONIZE, 0, pid))
+            .filter(|h| !h.is_null())
+    };
+    events.run_return(|event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent {
@@ -173,41 +178,51 @@ fn main() -> wry::Result<()> {
                     let _ = view.evaluate_script(&format!("setMaximized({next})"));
                 }
             }
-            Event::UserEvent(AppEvent::Available(release))=>{
-                let answer=rfd::MessageDialog::new().set_parent(&window)
-                    .set_title("Blockscope update")
-                    .set_description(format!("Blockscope {} is available. Download and install it for the next launch? Your current scan will stay open.",release.version))
-                    .set_buttons(rfd::MessageButtons::YesNo).show();
-                if answer==rfd::MessageDialogResult::Yes {
-                    let done=updates.clone();
-                    thread::spawn(move||{
-                        let _=done.send_event(AppEvent::Downloaded(release.download()));
-                    });
-                }
+            Event::UserEvent(AppEvent::Checked(id, release)) => {
+                available = release;
+                let version = available.as_ref().map(|r| r.version.to_string());
+                let _ = view.evaluate_script(&format!("receive({id},{})", json!(version)));
             }
-            Event::UserEvent(AppEvent::Downloaded(result))=>{
-                let message=match result {
-                    Err(e)=>format!("Update download failed: {e}"),
-                    Ok(file)=>match self_replace::self_replace(file.path()){
-                        Ok(())=>"Update installed. Close and reopen Blockscope to use it.".to_string(),
-                        Err(e)=>{
-                            let save=rfd::FileDialog::new().set_parent(&window)
-                                .set_title("Could not replace Blockscope. Save the update as a new file")
+            Event::UserEvent(AppEvent::Downloaded(id, result)) => {
+                let response = match result {
+                    Err(e) => json!({"error":format!("Download failed: {e}")}),
+                    Ok(file) => match self_replace::self_replace(file.path()) {
+                        Ok(()) => json!({"title":"Update installed","message":"Close and reopen Blockscope to use the new version."}),
+                        Err(_) => {
+                            let save = rfd::FileDialog::new().set_parent(&window)
+                                .set_title("Choose a writable location for the update")
                                 .set_file_name("Blockscope.exe").add_filter("Windows application",&["exe"]).save_file();
-                            match save{
-                                Some(dest)=>match update::save_copy(file.path(),&dest){
-                                    Ok(())=>format!("Update saved. Launch {} to use it.",dest.display()),
-                                    Err(e)=>format!("Could not save the update: {e}")
+                            match save {
+                                Some(dest) => match update::save_copy(file.path(), &dest) {
+                                    Ok(()) => json!({"title":"Update saved","message":format!("Open {} to use the new version.",dest.display())}),
+                                    Err(e) => json!({"error":format!("Could not save the update: {e}")})
                                 },
-                                None=>format!("Update not installed: {e}")
+                                None => json!({"title":"Update canceled","message":"The current version is still in use."})
                             }
                         }
                     }
                 };
-                rfd::MessageDialog::new().set_parent(&window).set_title("Blockscope update").set_description(message).show();
+                let _ = view.evaluate_script(&format!("receive({id},{response})"));
             }
             Event::UserEvent(AppEvent::Request((id, route, path))) => {
                 let result = match route.as_str() {
+                    "checkUpdate" => {
+                        let check = updates.clone();
+                        thread::spawn(move || {
+                            let _ = check.send_event(AppEvent::Checked(id,update::Release::latest()));
+                        });
+                        return;
+                    }
+                    "installUpdate" => {
+                        if let Some(release) = available.take() {
+                            let done = updates.clone();
+                            thread::spawn(move || {
+                                let _ = done.send_event(AppEvent::Downloaded(id,release.download()));
+                            });
+                            return;
+                        }
+                        json!({"error":"No verified release is available."})
+                    }
                     "close" => {
                         *flow = ControlFlow::Exit;
                         return;
@@ -305,5 +320,17 @@ fn main() -> wry::Result<()> {
             }
             _ => {}
         }
-    })
+    });
+    drop(scan);
+    drop(view);
+    drop(context);
+    drop(window);
+    if let Some(handle) = browser {
+        unsafe {
+            WaitForSingleObject(handle, 5000);
+            CloseHandle(handle);
+        }
+    }
+    drop(profile);
+    Ok(())
 }

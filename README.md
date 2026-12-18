@@ -16,7 +16,7 @@ Download the single executable and run it from a folder you can write to. No ins
 
 Nothing is scanned on startup. Click **Select location** and choose a folder or drive. Results appear as the scanner finds entries.
 
-WebView2 stores its local profile in `%LOCALAPPDATA%\Blockscope\WebView2`, not beside the executable. If you upgraded from 0.1.0, you can remove the old `Blockscope.exe.WebView2` folder after closing Blockscope.
+Each launch uses a temporary WebView2 profile under `%TEMP%`. Blockscope removes it on normal exit. It does not require a permanent app folder or keep scan history. If you upgraded from 0.1.0, you can remove the old `Blockscope.exe.WebView2` folder beside the executable after closing Blockscope.
 
 | To | Do this |
 | --- | --- |
