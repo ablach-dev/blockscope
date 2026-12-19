@@ -183,7 +183,16 @@ impl Dialog {
                 (Some(Self::Rename(item, name)), None)
             }
             Some(route) => (None, Some(Command::File(item, route, String::new()))),
-            None if menu.should_close() => (None, None),
+            None if ctx.input(|i| {
+                i.key_pressed(Key::Escape)
+                    || (i.pointer.primary_clicked()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !menu.response.rect.contains(p)))
+            }) =>
+            {
+                (None, None)
+            }
             _ => (Some(Self::Menu(item, at)), None),
         }
     }
