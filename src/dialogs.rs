@@ -118,11 +118,10 @@ impl Dialog {
             .order(Order::Foreground)
             .movable(false)
             .constrain(true);
-        let menu = Modal::new(Id::new("menu"))
-            .area(area)
-            .frame(panel(5))
-            .backdrop_color(Color32::TRANSPARENT)
-            .show(ctx, |ui| {
+        // A popup only intercepts its own bounds, so the tree can receive
+        // another right-click without first dismissing a modal backdrop.
+        let menu = area.show(ctx, |ui| {
+            panel(5).show(ui, |ui| {
                 ui.set_width(210.);
                 ui.spacing_mut().item_spacing.y = 1.;
                 for (route, label) in [
@@ -175,6 +174,7 @@ impl Dialog {
                     }
                 }
             });
+        });
         match chosen {
             Some("recycle") => (Some(Self::Confirm(item)), None),
             Some("properties") => (Some(Self::Properties(item)), None),

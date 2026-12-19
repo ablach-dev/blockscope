@@ -377,6 +377,11 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
+        if matches!(self.dialog, Some(Dialog::Menu(..)))
+            && ctx.input(|i| i.pointer.secondary_pressed())
+        {
+            self.dialog = None;
+        }
         if self.dialog.is_none()
             && let Some(action) = action
         {
