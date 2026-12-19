@@ -208,7 +208,7 @@ impl Dialog {
                 ui.horizontal(|ui|{
                     let (rect,_)=ui.allocate_exact_size(Vec2::splat(17.),Sense::hover());
                     chrome::logo(ui.painter(),rect.min,17.);
-                    ui.label("Blockscope");ui.weak("UPDATE");
+                    ui.label("Blockscope");
                 });
                 ui.separator();
             }
