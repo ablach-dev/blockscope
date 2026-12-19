@@ -259,7 +259,7 @@ impl Tree {
         }
         let count = if self.live() {
             format!(
-                "{} entries indexed · live",
+                "{} entries indexed",
                 number(self.stat("files") + self.stat("dirs"))
             )
         } else {
@@ -299,56 +299,61 @@ impl Tree {
                 .id_salt(("results", self.stat("session"))),
         );
         child.set_clip_rect(ui.clip_rect().intersect(rect));
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_viewport(&mut child, |ui, viewport| {
-                let content = ui.max_rect();
-                let visible = viewport.translate(content.min.to_vec2());
-                let width = ui.ctx().screen_rect().width();
-                let narrow = width <= 720.;
-                let font = (width * 0.023).clamp(22., 31.);
-                let summary_height = if narrow { 192. } else { 102. + font * 1.15 };
-                let summary = band(content, content.top(), summary_height);
-                let jump = if summary.intersects(visible) {
-                    self.summary(ui, summary, narrow, font)
-                } else {
-                    None
-                };
-                if jump.is_some() {
-                    self.filter.clear();
-                }
+        let width = ui.ctx().screen_rect().width();
+        let narrow = width <= 720.;
+        let stacked = narrow && rect.height() >= 480.;
+        let font = if narrow && !stacked {
+            18.
+        } else {
+            (width * 0.023).clamp(22., 31.)
+        };
+        let summary_height = if stacked { 192. } else { 102. + font * 1.15 };
+        let summary = band(rect, rect.top(), summary_height);
+        let jump = self.summary(&child, summary, stacked, font);
+        if jump.is_some() {
+            self.filter.clear();
+        }
 
-                let toolbar = band(
-                    content,
-                    summary.bottom() + 14.,
-                    if narrow { 109. } else { 63. },
-                );
-                let (action, filtered) = self.toolbar(ui, toolbar, scan, narrow);
-                let header = band(content, toolbar.bottom().max(visible.top()), HEAD);
-                let columns = Columns::new(header, narrow);
-                let sorted = columns.heading(ui, header, &mut self.sort);
-                if sorted || filtered || jump.is_some() {
-                    let filter = self.filter.to_lowercase();
-                    for (&id, folder) in &mut self.folders {
-                        if id == 0 || sorted {
-                            folder.arrange(self.sort, if id == 0 { &filter } else { "" });
-                        }
-                    }
-                    if let Some(id) = jump {
-                        self.open.entry(id).or_insert(PAGE);
-                        let root = &self.folders[&0];
-                        if let Some(pos) = (0..root.len())
-                            .position(|n| root.entries[root.index(n)].folder == Some(id))
-                        {
-                            let limit = (pos + 1).div_ceil(PAGE) * PAGE;
-                            self.open
-                                .entry(0)
-                                .and_modify(|end| *end = (*end).max(limit));
-                        }
-                    }
-                    self.rebuild(scan);
+        let toolbar = band(
+            rect,
+            summary.bottom() + 14.,
+            if stacked { 109. } else { 63. },
+        );
+        let (action, filtered) = self.toolbar(&mut child, toolbar, scan, stacked);
+        let header = band(rect, toolbar.bottom(), HEAD);
+        let columns = Columns::new(header, narrow);
+        let sorted = columns.heading(&child, header, &mut self.sort);
+        if sorted || filtered || jump.is_some() {
+            let filter = self.filter.to_lowercase();
+            for (&id, folder) in &mut self.folders {
+                if id == 0 || sorted {
+                    folder.arrange(self.sort, if id == 0 { &filter } else { "" });
                 }
-                let start = toolbar.bottom() + HEAD;
+            }
+            if let Some(id) = jump {
+                self.open.entry(id).or_insert(PAGE);
+                let root = &self.folders[&0];
+                if let Some(pos) =
+                    (0..root.len()).position(|n| root.entries[root.index(n)].folder == Some(id))
+                {
+                    let limit = (pos + 1).div_ceil(PAGE) * PAGE;
+                    self.open
+                        .entry(0)
+                        .and_modify(|end| *end = (*end).max(limit));
+                }
+            }
+            self.rebuild(scan);
+        }
+        // Only rows participate in scroll layout. The toolbar's text edit moves
+        // its own cursor and must not contribute to the height of the list.
+        let list = rect.with_min_y(header.bottom());
+        let mut rows = child.new_child(UiBuilder::new().max_rect(list));
+        rows.set_clip_rect(child.clip_rect().intersect(list));
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .show_viewport(&mut rows, |ui, _| {
+                let content = ui.max_rect();
+                let start = content.top();
                 if let Some(id) = jump {
                     if let Some(index) = self.lines.iter().position(|line| match line.row {
                         Row::Item(i) if line.parent == 0 => {
@@ -367,13 +372,8 @@ impl Tree {
                 } else {
                     self.lines.len() as f32 * ROW
                 };
-                ui.set_min_height(start - content.top() + height + 1.);
                 let body = band(content, start, height + 1.);
-                ui.set_clip_rect(ui.clip_rect().intersect(band(
-                    visible,
-                    header.bottom(),
-                    (visible.bottom() - header.bottom()).max(0.),
-                )));
+                ui.expand_to_include_rect(body);
                 panel(ui.painter(), body);
                 if self.lines.is_empty() {
                     let msg = self.folders[&0].error.as_deref().unwrap_or_else(|| {
@@ -457,7 +457,14 @@ impl Tree {
                                 )
                             })
                         });
-                    if response.clicked() || response.secondary_clicked() {
+                    // Closing a branch or opening a menu ends the previous selection.
+                    // Keep an expanded row focusable for Delete and keyboard navigation.
+                    if response.clicked_elsewhere()
+                        || response.secondary_clicked()
+                        || (response.clicked() && (expanded || entry.folder.is_none()))
+                    {
+                        response.surrender_focus();
+                    } else if response.clicked() {
                         response.request_focus();
                     }
                     if delete
@@ -489,9 +496,6 @@ impl Tree {
                         PALETTE[6]
                     };
                     columns.entry(ui.painter(), &response, entry, depth, expanded, share, tone);
-                    if response.hovered() {
-                        response.on_hover_text(format!("{} · {}", entry.name, size(entry.bytes)));
-                    }
                 }
             }
         }
@@ -640,9 +644,14 @@ impl Tree {
                 let w = rect.width() / 2.;
                 ((i % 2) as f32 * w, (i / 2) as f32 * 75., w, 15.)
             } else if i == 0 {
-                (0., 0., 1.5 * unit, 24.)
+                (0., 0., 1.5 * unit, if font < 22. { 10. } else { 24. })
             } else {
-                ((i as f32 + 0.5) * unit, 0., unit, 24.)
+                (
+                    (i as f32 + 0.5) * unit,
+                    0.,
+                    unit,
+                    if font < 22. { 10. } else { 24. },
+                )
             };
             let cell = Rect::from_min_size(rect.min + vec2(x, y + 16.), vec2(w, 24. + font * 1.15));
             if x > 0. {
@@ -852,7 +861,12 @@ impl Columns {
         p.rect_filled(r, 0, Color32::from_gray(bg));
         p.line_segment([r.left_top(), r.right_top()], Stroke::new(1_f32, TRACK));
         if response.has_focus() {
-            border(p, r, WHITE);
+            // Inset the marker so adjacent row dividers never paint over it.
+            p.rect_filled(
+                Rect::from_min_size(r.left_top() + vec2(4., 7.), vec2(2., r.height() - 14.)),
+                0.,
+                MUTED,
+            );
         }
         let ink = if hover { WHITE } else { INK };
         let y = r.center().y;
@@ -905,14 +919,15 @@ impl Columns {
             path(p, icon, MUTED, &[(10., 1.), (10., 6.), (14., 6.)]);
         }
         let name_x = origin.x + 53.;
-        text(
-            p,
-            column(r, name_x, self.name.right() - name_x),
-            Align2::LEFT_CENTER,
-            &entry.name,
-            15.,
-            ink,
-        );
+        let name_rect = column(r, name_x, self.name.right() - name_x);
+        let truncated = text(p, name_rect, Align2::LEFT_CENTER, &entry.name, 15., ink);
+        if truncated
+            && response
+                .hover_pos()
+                .is_some_and(|pos| name_rect.contains(pos))
+        {
+            response.clone().on_hover_text(&entry.name);
+        }
         if let Some(track) = self.track {
             let bar = band(track, y - 6., 12.);
             p.rect_filled(bar, 0, TRACK);
@@ -978,9 +993,9 @@ fn text(
     value: impl Into<String>,
     font: f32,
     color: Color32,
-) {
+) -> bool {
     let job = LayoutJob::simple_singleline(value.into(), FontId::proportional(font), color);
-    paint_job(p, rect, align, job);
+    paint_job(p, rect, align, job)
 }
 
 fn label(p: &Painter, rect: Rect, align: Align2, value: &str, color: Color32) {
@@ -994,14 +1009,16 @@ fn label(p: &Painter, rect: Rect, align: Align2, value: &str, color: Color32) {
     );
 }
 
-fn paint_job(p: &Painter, rect: Rect, align: Align2, mut job: LayoutJob) {
+fn paint_job(p: &Painter, rect: Rect, align: Align2, mut job: LayoutJob) -> bool {
     if rect.width() <= 0. {
-        return;
+        return false;
     }
     job.wrap = TextWrapping::truncate_at_width(rect.width());
     let galley = p.layout_job(job);
+    let elided = galley.elided;
     let pos = align.align_size_within_rect(galley.size(), rect).min;
     p.galley(pos, galley, INK);
+    elided
 }
 
 fn button(ui: &Ui, rect: Rect, id: impl std::hash::Hash, title: &str) -> egui::Response {
