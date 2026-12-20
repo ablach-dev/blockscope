@@ -96,31 +96,54 @@ impl Filters {
             })
     }
     pub(crate) fn show(&mut self, ui: &mut Ui) {
-        ui.heading("Cleanup filters");
-        ui.weak("Click a number to type an exact value.");
         ui.horizontal(|ui| {
-            ui.label("Minimum");
-            ui.add(
-                egui::DragValue::new(&mut self.min_mib)
-                    .range(1..=100_000_000)
-                    .suffix(" MiB"),
-            );
-            ui.label("Unchanged");
-            ui.add(
-                egui::DragValue::new(&mut self.min_days)
-                    .range(0..=100_000)
-                    .suffix(" days"),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            for (kind, title) in Kind::OPTIONS {
-                ui.selectable_value(&mut self.kind, kind, title);
-            }
+            ui.heading("Cleanup filters");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("Reset").frame(false))
+                    .on_hover_text("Restore default filters")
+                    .clicked()
+                {
+                    *self = Self {
+                        root: std::mem::take(&mut self.root),
+                        ..Default::default()
+                    };
+                }
+            });
         });
         ui.separator();
+        let field = vec2(210., 36.);
+        let label = |ui: &mut Ui, title: &str| {
+            let (r, _) = ui.allocate_exact_size(vec2(182., 36.), Sense::hover());
+            text(ui.painter(), r, Align2::LEFT_CENTER, title, 16., INK);
+        };
+        for (title, value, range, unit) in [
+            ("Minimum size", &mut self.min_mib, 1..=100_000_000, " MiB"),
+            ("Unchanged for", &mut self.min_days, 0..=100_000, " days"),
+        ] {
+            ui.horizontal(|ui| {
+                label(ui, title);
+                ui.add_sized(field, egui::DragValue::new(value).range(range).suffix(unit))
+                    .on_hover_text("Click to type an exact value");
+            });
+        }
         ui.horizontal(|ui| {
-            ui.label("Excluded folders");
-            if ui.button("Add folder…").clicked()
+            label(ui, "File type");
+            ui.spacing_mut().interact_size.y = field.y;
+            egui::ComboBox::from_id_salt("file_type")
+                .width(field.x)
+                .selected_text(Kind::OPTIONS[self.kind as usize].1)
+                .show_ui(ui, |ui| {
+                    for (kind, title) in Kind::OPTIONS {
+                        ui.selectable_value(&mut self.kind, kind, title);
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            label(ui, "Excluded folders");
+            if ui
+                .add_sized(field, egui::Button::new("Add folder…"))
+                .clicked()
                 && let Some(dir) = rfd::FileDialog::new()
                     .set_directory(&self.root)
                     .pick_folder()
@@ -134,23 +157,19 @@ impl Filters {
                 }
             }
         });
-        egui::ScrollArea::vertical().max_height(74.).show(ui, |ui| {
-            self.excluded.retain(|dir| {
-                ui.horizontal(|ui| {
-                    let keep = !ui.small_button("Remove").clicked();
-                    let path = dir.to_string_lossy();
-                    ui.add(egui::Label::new(path.as_ref()).truncate())
-                        .on_hover_text(path.as_ref());
-                    keep
-                })
-                .inner
+        if !self.excluded.is_empty() {
+            egui::ScrollArea::vertical().max_height(64.).show(ui, |ui| {
+                self.excluded.retain(|dir| {
+                    ui.horizontal(|ui| {
+                        let keep = !ui.small_button("Remove").clicked();
+                        let path = dir.to_string_lossy();
+                        ui.add(egui::Label::new(path.as_ref()).truncate())
+                            .on_hover_text(path.as_ref());
+                        keep
+                    })
+                    .inner
+                });
             });
-        });
-        if ui.small_button("Restore defaults").clicked() {
-            *self = Self {
-                root: self.root.clone(),
-                ..Default::default()
-            };
         }
     }
 }

@@ -249,6 +249,13 @@ impl App {
             return Ok(());
         }
         match action {
+            Action::Batch(items, delete) => {
+                self.dialog = Some(if delete {
+                    Dialog::BatchConfirm(items)
+                } else {
+                    Dialog::BatchMenu(items, ctx.pointer_interact_pos().unwrap_or_default())
+                })
+            }
             Action::Filters(filters) => self.dialog = Some(Dialog::Filters(filters)),
             Action::Review(files) => {
                 let scan = self.scan.as_ref().unwrap();
@@ -356,6 +363,10 @@ impl App {
 
     fn command(&mut self, cmd: dialogs::Command, ctx: &Context) -> Result<(), String> {
         match cmd {
+            dialogs::Command::Batch(items) => {
+                let label = format!("{} selected items", items.len());
+                self.recycle(ctx, items.into_iter().map(|item| item.key).collect(), label);
+            }
             dialogs::Command::Apply(filters) => self.tree.cleanup.apply(filters),
             dialogs::Command::Recycle(files) => {
                 let label = format!("{} selected files", files.len());
@@ -441,7 +452,7 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
-        if matches!(self.dialog, Some(Dialog::Menu(..)))
+        if matches!(self.dialog, Some(Dialog::Menu(..) | Dialog::BatchMenu(..)))
             && ctx.input(|i| i.pointer.secondary_pressed())
         {
             self.dialog = None;

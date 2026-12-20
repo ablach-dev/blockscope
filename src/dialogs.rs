@@ -24,6 +24,8 @@ impl Item {
 }
 
 pub enum Dialog {
+    BatchMenu(Vec<crate::tree::BatchItem>, Pos2),
+    BatchConfirm(Vec<crate::tree::BatchItem>),
     Filters(crate::tree::cleanup::Filters),
     Review(crate::review::Review),
     Menu(Item, Pos2),
@@ -36,6 +38,7 @@ pub enum Dialog {
     Message(&'static str, String),
 }
 pub enum Command {
+    Batch(Vec<crate::tree::BatchItem>),
     Apply(crate::tree::cleanup::Filters),
     Recycle(Vec<crate::scan::Candidate>),
     File(Item, &'static str, String),
@@ -64,7 +67,7 @@ fn modified(ms: u64) -> Option<String> {
         }
     }
     Some(format!(
-        "Modified {:04}-{:02}-{:02}  {:02}:{:02}:{:02}",
+        "{:04}-{:02}-{:02}  {:02}:{:02}:{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     ))
 }
@@ -75,8 +78,60 @@ fn panel(padding: i8) -> Frame {
         .stroke(Stroke::new(1_f32, Color32::from_gray(64)))
         .inner_margin(padding)
 }
+fn heading(ui: &mut Ui, title: &str) {
+    ui.heading(title);
+    ui.separator();
+}
+
+fn detail(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(94., 22.), Sense::hover());
+        ui.painter().text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(15.),
+            ui.visuals().weak_text_color(),
+        );
+        ui.add(Label::new(value).truncate().selectable(true))
+            .on_hover_text(value);
+    });
+}
+
+fn menu_row(ui: &mut Ui, label: &str, allowed: bool, delete: bool) -> bool {
+    let (rect, b) = ui.allocate_exact_size(
+        vec2(210., 33.),
+        if allowed {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if allowed && (b.hovered() || b.has_focus()) {
+        ui.painter().rect_filled(rect, 0., Color32::from_gray(36));
+    }
+    ui.painter().text(
+        rect.left_center() + vec2(12., 0.),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(15.),
+        Color32::from_gray(if allowed { 237 } else { 105 }),
+    );
+    if delete {
+        ui.painter().text(
+            rect.right_center() - vec2(10., 0.),
+            Align2::RIGHT_CENTER,
+            "Del",
+            FontId::proportional(13.),
+            Color32::GRAY,
+        );
+    }
+    allowed && b.clicked()
+}
+
 fn actions(ui: &mut Ui, cancel: &str, accept: &str) -> Decision {
-    ui.add_space(10.);
+    ui.separator();
+    ui.add_space(3.);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if !accept.is_empty()
             && ui
@@ -143,38 +198,13 @@ impl Dialog {
                     let allowed = protected.is_none()
                         || !(matches!(route, "rename" | "recycle")
                             || (route == "open" && item.files.is_none()));
-                    let (rect, b) = ui.allocate_exact_size(
-                        vec2(210., 33.),
-                        if allowed {
-                            Sense::click()
-                        } else {
-                            Sense::hover()
-                        },
-                    );
-                    if allowed && (b.hovered() || b.has_focus()) {
-                        ui.painter().rect_filled(rect, 0., Color32::from_gray(36));
-                    }
-                    ui.painter().text(
-                        rect.left_center() + vec2(12., 0.),
-                        Align2::LEFT_CENTER,
-                        label,
-                        FontId::proportional(15.),
-                        Color32::from_gray(if allowed { 237 } else { 105 }),
-                    );
-                    if allowed && b.clicked() {
+                    if menu_row(ui, label, allowed, route == "recycle") {
                         chosen = Some(route);
                     }
-                    if route == "recycle" {
-                        ui.painter().text(
-                            b.rect.right_center() - vec2(10., 0.),
-                            Align2::RIGHT_CENTER,
-                            "Del",
-                            FontId::proportional(13.),
-                            Color32::GRAY,
-                        );
-                        if let Some(reason) = protected {
-                            ui.small(reason);
-                        }
+                    if route == "recycle"
+                        && let Some(reason) = protected
+                    {
+                        ui.small(reason);
                     }
                 }
             });
@@ -202,6 +232,43 @@ impl Dialog {
     }
 
     pub fn show(mut self, ctx: &Context) -> (Option<Self>, Option<Command>) {
+        if let Self::BatchMenu(items, at) = self {
+            let menu = Area::new(Id::new("batch_menu"))
+                .fixed_pos(at)
+                .order(Order::Foreground)
+                .movable(false)
+                .constrain(true)
+                .show(ctx, |ui| {
+                    panel(5)
+                        .show(ui, |ui| {
+                            ui.set_width(210.);
+                            ui.spacing_mut().item_spacing.y = 1.;
+                            let copy = menu_row(ui, "Copy paths", true, false);
+                            let delete = menu_row(ui, "Delete…", true, false);
+                            (copy, delete)
+                        })
+                        .inner
+                });
+            if menu.inner.0 {
+                ctx.copy_text(
+                    items
+                        .iter()
+                        .map(|item| item.path.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("\r\n"),
+                );
+                return (None, None);
+            }
+            if menu.inner.1 {
+                return (Some(Self::BatchConfirm(items)), None);
+            }
+            if menu.response.clicked_elsewhere() && ctx.input(|i| i.pointer.primary_clicked())
+                || ctx.input(|i| i.key_pressed(Key::Escape))
+            {
+                return (None, None);
+            }
+            return (Some(Self::BatchMenu(items, at)), None);
+        }
         if let Self::Review(review) = &mut self {
             return match review.show(ctx) {
                 None => (Some(self), None),
@@ -213,64 +280,164 @@ impl Dialog {
             return Self::menu(ctx, item, at);
         }
         let id = Id::new(std::mem::discriminant(&self));
-        let response=Modal::new(id).frame(panel(21)).backdrop_color(Color32::from_black_alpha(155)).show(ctx,|ui|{
-            ui.set_width(if matches!(self,Self::License(_)){(ctx.screen_rect().width()-90.).min(660.)}else{400.});
-            if matches!(self,Self::Update(_)|Self::Downloading){
-                ui.horizontal(|ui|{
-                    let (rect,_)=ui.allocate_exact_size(Vec2::splat(17.),Sense::hover());
-                    chrome::logo(ui.painter(),rect.min,17.);
-                    ui.label("Blockscope");
+        let response = Modal::new(id)
+            .frame(panel(21))
+            .backdrop_color(Color32::from_black_alpha(155))
+            .show(ctx, |ui| {
+                ui.set_width(if matches!(self, Self::License(_)) {
+                    (ctx.screen_rect().width() - 90.).min(660.)
+                } else {
+                    400.
                 });
-                ui.separator();
-            }
-            match &mut self{
-                Self::Update(r)=>{
-                    ui.heading("Update available");
-                    ui.label(format!("Blockscope {} is available. Installing it will restart Blockscope and clear the current scan.",r.version));
-                    actions(ui,"Not now","Update and restart")
+                if matches!(self, Self::Update(_) | Self::Downloading) {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(17.), Sense::hover());
+                        chrome::logo(ui.painter(), rect.min, 17.);
+                        ui.label("Blockscope");
+                    });
+                    ui.separator();
                 }
-                Self::Downloading=>{
-                    ui.heading("Updating Blockscope");ui.label("Downloading and verifying the update…");progress(ui);Decision::Keep
-                }
-                Self::Message(title,message)=>{ui.heading(*title);ui.label(message.as_str());actions(ui,"Done","")}
-                Self::Confirm(item)=>{
-                    ui.heading("Move to Recycle Bin?");ui.add(Label::new(item.path()).wrap());
-                    ui.weak(if item.files.is_some(){"This moves the entire folder, including files not yet scanned."}else{"You can restore this file from the Windows Recycle Bin."});
-                    actions(ui,"Cancel","Move to Recycle Bin")
-                }
-                Self::Rename(_,name)=>{
-                    ui.heading("Rename");
-                    let input=ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
-                    if input.lost_focus()&&ui.input(|i|i.key_pressed(Key::Enter)){return Decision::Accept;}
-                    input.request_focus();actions(ui,"Cancel","Rename")
-                }
-                Self::Properties(item)=>{
-                    ui.heading("Properties");ui.add(Label::new(item.path()).wrap());
-                    ui.label(format!("{}{}",crate::tree::size(item.bytes),item.files.map_or_else(String::new,|n|format!("  ·  {n} files"))));
-                    if let Some(stamp)=item.info["modified"].as_u64().and_then(modified){ui.weak(stamp);}
-                    if let Some(reason)=item.protection(){ui.weak(reason);}
-                    actions(ui,"Close","")
-                }
-                Self::License(page)=>{
-                    ui.heading("Licenses");
-                    ui.horizontal(|ui|{
-                        for (idx,label) in ["Blockscope","Geist Pixel · OFL","Third-party notices"].iter().enumerate(){
-                            ui.selectable_value(page,idx,*label);
+                match &mut self {
+                    Self::Update(r) => {
+                        ui.heading("Update available");
+                        ui.label(format!("Blockscope {} is ready to install.", r.version));
+                        ui.weak("Restarting clears the current scan.");
+                        actions(ui, "Not now", "Update and restart")
+                    }
+                    Self::Downloading => {
+                        ui.heading("Updating Blockscope");
+                        ui.label("Downloading and verifying the update…");
+                        progress(ui);
+                        Decision::Keep
+                    }
+                    Self::Message(title, message) => {
+                        heading(ui, title);
+                        ScrollArea::vertical().max_height(180.).show(ui, |ui| {
+                            ui.add(Label::new(message.as_str()).wrap().selectable(true));
+                        });
+                        actions(ui, "Done", "")
+                    }
+                    Self::BatchConfirm(items) => {
+                        heading(ui, "Move to Recycle Bin?");
+                        ui.weak(format!(
+                            "{} {}",
+                            items.len(),
+                            if items.len() == 1 { "item" } else { "items" }
+                        ));
+                        if items.iter().any(|i| i.folder) {
+                            ui.weak("Folders include all contents, even files not yet scanned.");
                         }
-                    });
-                    let text=[include_str!("../LICENSE"),include_str!("../FONT-LICENSE.txt"),include_str!("../THIRD-PARTY-NOTICES.txt")][*page];
-                    ScrollArea::vertical().id_salt(*page).max_height(ctx.screen_rect().height()*0.62).show(ui,|ui|{
-                        ui.add(Label::new(text).wrap().selectable(true));
-                    });
-                    actions(ui,"Close","")
+                        ScrollArea::vertical().max_height(154.).show_rows(
+                            ui,
+                            40.,
+                            items.len(),
+                            |ui, range| {
+                                for i in range {
+                                    let path = &items[i].path;
+                                    ui.allocate_ui_with_layout(
+                                        vec2(ui.available_width(), 40.),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.;
+                                            ui.add(
+                                                Label::new(
+                                                    path.file_name().unwrap().to_string_lossy(),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(
+                                                        path.parent().unwrap().to_string_lossy(),
+                                                    )
+                                                    .small()
+                                                    .weak(),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    )
+                                    .response
+                                    .on_hover_text(path.to_string_lossy());
+                                }
+                            },
+                        );
+                        ui.weak("Protected or changed items will be skipped.");
+                        actions(ui, "Cancel", "Move to Recycle Bin")
+                    }
+                    Self::BatchMenu(..) => unreachable!(),
+                    Self::Confirm(item) => {
+                        heading(ui, "Move to Recycle Bin?");
+                        detail(ui, "Name", &item.name);
+                        detail(ui, "Path", item.path());
+                        ui.weak(if item.files.is_some() {
+                            "This moves the entire folder, including files not yet scanned."
+                        } else {
+                            "You can restore this file from the Recycle Bin."
+                        });
+                        actions(ui, "Cancel", "Move to Recycle Bin")
+                    }
+                    Self::Rename(_, name) => {
+                        heading(ui, "Rename");
+                        let input = ui.add(
+                            TextEdit::singleline(name)
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(10, 9)),
+                        );
+                        if input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            return Decision::Accept;
+                        }
+                        input.request_focus();
+                        actions(ui, "Cancel", "Rename")
+                    }
+                    Self::Properties(item) => {
+                        heading(ui, "Properties");
+                        detail(ui, "Name", &item.name);
+                        detail(ui, "Path", item.path());
+                        detail(ui, "Size", &crate::tree::size(item.bytes));
+                        if let Some(n) = item.files {
+                            detail(ui, "Files", &n.to_string());
+                        }
+                        if let Some(stamp) = item.info["modified"].as_u64().and_then(modified) {
+                            detail(ui, "Modified", &stamp);
+                        }
+                        if let Some(reason) = item.protection() {
+                            ui.weak(reason);
+                        }
+                        actions(ui, "Close", "")
+                    }
+                    Self::License(page) => {
+                        ui.heading("Licenses");
+                        ui.horizontal(|ui| {
+                            for (idx, label) in
+                                ["Blockscope", "Geist Pixel · OFL", "Third-party notices"]
+                                    .iter()
+                                    .enumerate()
+                            {
+                                ui.selectable_value(page, idx, *label);
+                            }
+                        });
+                        let text = [
+                            include_str!("../LICENSE"),
+                            include_str!("../FONT-LICENSE.txt"),
+                            include_str!("../THIRD-PARTY-NOTICES.txt"),
+                        ][*page];
+                        ui.separator();
+                        ScrollArea::vertical()
+                            .id_salt(*page)
+                            .max_height((ctx.screen_rect().height() - 245.).min(520.))
+                            .show(ui, |ui| {
+                                ui.add(Label::new(text).wrap().selectable(true));
+                            });
+                        actions(ui, "Close", "")
+                    }
+                    Self::Filters(filters) => {
+                        filters.show(ui);
+                        actions(ui, "Cancel", "Apply filters")
+                    }
+                    Self::Menu(..) | Self::Review(_) => unreachable!(),
                 }
-                Self::Filters(filters)=>{
-                    filters.show(ui);
-                    actions(ui,"Cancel","Apply filters")
-                }
-                Self::Menu(..)|Self::Review(_)=>unreachable!(),
-            }
-        });
+            });
         if !matches!(self, Self::Downloading)
             && (response.should_close() || matches!(response.inner, Decision::Cancel))
         {
@@ -278,6 +445,7 @@ impl Dialog {
         }
         if matches!(response.inner, Decision::Accept) {
             let cmd = match self {
+                Self::BatchConfirm(items) => Command::Batch(items),
                 Self::Filters(filters) => Command::Apply(filters),
                 Self::Update(release) => Command::Install(release),
                 Self::Rename(item, name) => Command::File(item, "rename", name),

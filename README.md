@@ -22,6 +22,7 @@ Blockscope keeps scan results in memory and creates no browser profile or settin
 | --- | --- |
 | Find the largest items | Sort by **Size**, or hover over the distribution bar to see each item's name and size. Click a folder segment to expand it. |
 | Explore a folder | Click anywhere on its row to expand it in place. Click again to collapse it. |
+| Select items | Click a file to highlight it. Ctrl-click toggles files or folders; Shift-click selects a range. Right-click the selection to copy paths or review a deletion. Press Esc to clear. |
 | Work with an item | Right-click for Open, Show in Explorer, Copy, Copy as path, Rename, Delete or Properties. |
 | Change locations | Use the folder icon to start another scan. The home icon clears the results. |
 | Track a deletion | Follow the item name and elapsed time while Windows moves it to the Recycle Bin. Your scan keeps running. |

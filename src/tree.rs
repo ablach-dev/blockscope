@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -26,6 +26,7 @@ const TRACK: Color32 = Color32::from_gray(36);
 const PALETTE: [u8; 7] = [250, 188, 145, 214, 115, 163, 102];
 
 pub enum Action {
+    Batch(Vec<BatchItem>, bool),
     Review(Vec<crate::scan::Candidate>),
     Filters(cleanup::Filters),
     Pick,
@@ -171,6 +172,19 @@ struct Line {
     row: Row,
 }
 
+pub struct BatchItem {
+    pub key: (usize, usize),
+    pub path: std::path::PathBuf,
+    pub folder: bool,
+}
+
+fn row_key(line: &Line, folders: &HashMap<usize, Folder>) -> Option<(usize, usize)> {
+    let Row::Item(index) = line.row else {
+        return None;
+    };
+    Some((line.parent, folders[&line.parent].entries[index].slot))
+}
+
 #[derive(Default)]
 pub struct Tree {
     stats: Value,
@@ -179,6 +193,9 @@ pub struct Tree {
     // An expanded folder owns its own pagination limit, including the root.
     open: HashMap<usize, usize>,
     lines: Vec<Line>,
+    selected: HashSet<(usize, usize)>,
+    anchor: Option<(usize, usize)>,
+    selection_size: u64,
     sort: Sort,
     filter: String,
     footer: String,
@@ -189,6 +206,8 @@ impl Tree {
     pub fn invalidate(&mut self) {
         self.updated = None;
         self.cleanup.clear_results();
+        self.selected.clear();
+        self.anchor = None;
     }
 
     pub fn footer(&self) -> String {
@@ -198,6 +217,13 @@ impl Tree {
                 number(self.cleanup.matches.len() as u64),
                 number(self.stat("files")),
                 number(self.stat("skipped"))
+            );
+        }
+        if !self.selected.is_empty() {
+            return format!(
+                "{} selected  ·  {}",
+                number(self.selected.len() as u64),
+                size(self.selection_size)
             );
         }
         self.footer.clone()
@@ -268,6 +294,9 @@ impl Tree {
                 }
                 path.pop();
             }
+        }
+        if !self.selected.is_empty() || self.anchor.is_some() {
+            self.update_selection();
         }
         let root = &self.folders[&0];
         if root.error.is_some() {
@@ -420,6 +449,89 @@ impl Tree {
             .inner
     }
 
+    // Only count top-level selections: a selected folder already includes its children.
+    fn update_selection(&mut self) {
+        let mut visible = HashSet::with_capacity(self.selected.len());
+        let mut covered = None;
+        let mut anchor = None;
+        self.selection_size = 0;
+        for line in &self.lines {
+            let Some(key) = row_key(line, &self.folders) else {
+                continue;
+            };
+            if self.anchor == Some(key) {
+                anchor = Some(key);
+            }
+            if covered.is_some_and(|depth| line.depth <= depth) {
+                covered = None;
+            }
+            if self.selected.contains(&key) {
+                visible.insert(key);
+                if covered.is_none()
+                    && let Row::Item(i) = line.row
+                {
+                    self.selection_size += self.folders[&line.parent].entries[i].bytes;
+                    covered = Some(line.depth);
+                }
+            }
+        }
+        self.selected = visible;
+        self.anchor = anchor;
+    }
+
+    fn select_row(&mut self, n: usize, ctrl: bool, shift: bool) {
+        let key = row_key(&self.lines[n], &self.folders).unwrap();
+        if !ctrl {
+            self.selected.clear();
+        }
+        if shift
+            && let Some(anchor) = self.anchor
+            && let Some(a) = self
+                .lines
+                .iter()
+                .position(|l| row_key(l, &self.folders) == Some(anchor))
+        {
+            self.selected.extend(
+                self.lines[a.min(n)..=a.max(n)]
+                    .iter()
+                    .filter_map(|l| row_key(l, &self.folders)),
+            );
+        } else {
+            if !self.selected.insert(key) {
+                self.selected.remove(&key);
+            }
+            self.anchor = Some(key);
+        }
+        self.update_selection();
+    }
+
+    fn batch(&self, scan: &Scan, delete: bool) -> Action {
+        let mut paths = vec![scan.root.clone()];
+        let mut targets = Vec::new();
+        let mut covered = None;
+        for line in &self.lines {
+            let Row::Item(i) = line.row else { continue };
+            if covered.is_some_and(|depth| line.depth > depth) {
+                continue;
+            }
+            covered = None;
+            let e = &self.folders[&line.parent].entries[i];
+            let key = (line.parent, e.slot);
+            paths.truncate(line.depth + 1);
+            if self.selected.contains(&key) {
+                targets.push(BatchItem {
+                    key,
+                    path: paths[line.depth].join(&e.name),
+                    folder: e.folder.is_some(),
+                });
+                covered = Some(line.depth);
+            } else if e.folder.is_some_and(|id| self.open.contains_key(&id)) {
+                paths.push(paths[line.depth].join(&e.name));
+            }
+        }
+        Action::Batch(targets, delete)
+    }
+
     fn rows(
         &mut self,
         ui: &Ui,
@@ -433,6 +545,34 @@ impl Tree {
         let total = self.stat("bytes").max(1) as f64;
         let mut changed = false;
         let mut selected = None;
+        let mut click = None;
+        let delete_pressed = ui.is_enabled()
+            && ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key: egui::Key::Delete,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
+            });
+        if ui.is_enabled()
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || (i.pointer.any_click()
+                        && i.pointer.interact_pos().is_some_and(|p| {
+                            ui.clip_rect().contains(p)
+                                && p.y >= start + self.lines.len() as f32 * ROW
+                        }))
+            })
+        {
+            self.selected.clear();
+            self.anchor = None;
+        }
         for n in first..last.min(self.lines.len()) {
             let rect = band(content, start + n as f32 * ROW, ROW).shrink2(vec2(1., 0.));
             let Line { parent, depth, row } = self.lines[n];
@@ -462,35 +602,14 @@ impl Tree {
                         .interact(rect, id, Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
                     let expanded = entry.folder.is_some_and(|id| self.open.contains_key(&id));
-                    let delete = ui.is_enabled()
-                        && response.has_focus()
-                        && ui.input(|i| {
-                            i.events.iter().any(|e| {
-                                matches!(
-                                    e,
-                                    egui::Event::Key {
-                                        key: egui::Key::Delete,
-                                        pressed: true,
-                                        repeat: false,
-                                        ..
-                                    }
-                                )
-                            })
-                        });
-                    // Closing a branch or opening a menu ends the previous selection.
-                    // Keep an expanded row focusable for Delete and keyboard navigation.
-                    if response.clicked_elsewhere()
-                        || response.secondary_clicked()
-                        || (response.clicked() && (expanded || entry.folder.is_none()))
+                    let key = (parent, entry.slot);
+                    let marked = self.selected.contains(&key);
+                    let delete = delete_pressed && marked && response.has_focus();
+                    if (delete || response.secondary_clicked()) && marked && self.selected.len() > 1
                     {
-                        response.surrender_focus();
-                    } else if response.clicked() {
-                        response.request_focus();
-                    }
-                    if delete
-                        || response.secondary_clicked()
-                        || (response.clicked() && entry.folder.is_none())
-                    {
+                        selected = Some(self.batch(scan, delete));
+                    } else if delete || response.secondary_clicked() {
+                        click = Some((n, false, false));
                         selected = Some(Action::Item {
                             parent,
                             slot: entry.slot,
@@ -500,7 +619,21 @@ impl Tree {
                             delete,
                         });
                     } else if response.clicked() {
-                        if let Some(id) = entry.folder {
+                        response.request_focus();
+                        let mods = ui.input(|i| i.modifiers);
+                        if mods.ctrl || mods.shift || entry.folder.is_none() {
+                            click = Some((n, mods.ctrl, mods.shift));
+                            if marked && mods.ctrl && !mods.shift {
+                                response.surrender_focus();
+                            }
+                        } else if let Some(id) = entry.folder {
+                            self.selected.clear();
+                            self.anchor = None;
+                            if expanded {
+                                response.surrender_focus();
+                            } else {
+                                click = Some((n, false, false));
+                            }
                             if expanded {
                                 self.open.remove(&id);
                             } else {
@@ -515,9 +648,29 @@ impl Tree {
                     } else {
                         PALETTE[6]
                     };
-                    columns.entry(ui.painter(), &response, entry, depth, expanded, share, tone);
+                    columns.entry(
+                        ui.painter(),
+                        &response,
+                        entry,
+                        depth,
+                        expanded,
+                        share,
+                        tone,
+                        marked,
+                    );
                 }
             }
+        }
+        if let Some((n, ctrl, shift)) = click {
+            self.select_row(n, ctrl, shift);
+            ui.ctx().request_repaint();
+        }
+        if delete_pressed
+            && selected.is_none()
+            && !self.selected.is_empty()
+            && !ui.ctx().wants_keyboard_input()
+        {
+            selected = Some(self.batch(scan, true));
         }
         if changed {
             self.rebuild(scan);
@@ -879,10 +1032,13 @@ impl Columns {
         expanded: bool,
         share: f64,
         tone: u8,
+        marked: bool,
     ) {
         let r = response.rect;
         let hover = response.hovered();
-        let bg = if hover {
+        let bg = if marked {
+            if hover { 50 } else { 42 }
+        } else if hover {
             32
         } else if expanded {
             25
@@ -893,7 +1049,7 @@ impl Columns {
         };
         p.rect_filled(r, 0, Color32::from_gray(bg));
         p.line_segment([r.left_top(), r.right_top()], Stroke::new(1_f32, TRACK));
-        if response.has_focus() {
+        if marked {
             // Inset the marker so adjacent row dividers never paint over it.
             p.rect_filled(
                 Rect::from_min_size(r.left_top() + vec2(4., 7.), vec2(2., r.height() - 14.)),
