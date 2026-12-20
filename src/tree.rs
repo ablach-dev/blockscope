@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod cleanup;
+use cleanup::Cleanup;
 const PAGE: usize = 200;
 const ROW: f32 = 37.;
 const HEAD: f32 = 38.;
@@ -24,6 +26,8 @@ const TRACK: Color32 = Color32::from_gray(36);
 const PALETTE: [u8; 7] = [250, 188, 145, 214, 115, 163, 102];
 
 pub enum Action {
+    Review(Vec<crate::scan::Candidate>),
+    Filters(cleanup::Filters),
     Pick,
     Refresh,
     Clear,
@@ -178,14 +182,24 @@ pub struct Tree {
     sort: Sort,
     filter: String,
     footer: String,
+    pub(crate) cleanup: Cleanup,
 }
 
 impl Tree {
     pub fn invalidate(&mut self) {
         self.updated = None;
+        self.cleanup.clear_results();
     }
 
     pub fn footer(&self) -> String {
+        if self.cleanup.active {
+            return format!(
+                "{} matching files  ·  {} indexed  ·  {} skipped",
+                number(self.cleanup.matches.len() as u64),
+                number(self.stat("files")),
+                number(self.stat("skipped"))
+            );
+        }
         self.footer.clone()
     }
 
@@ -200,6 +214,9 @@ impl Tree {
     fn refresh(&mut self, scan: &mut Scan) {
         self.folders.clear();
         self.stats = scan.view(0);
+        if self.cleanup.active {
+            self.cleanup.sync(scan);
+        }
         self.open.entry(0).or_insert(PAGE);
         self.folders.insert(
             0,
@@ -308,6 +325,9 @@ impl Tree {
             (width * 0.023).clamp(22., 31.)
         };
         let summary_height = if stacked { 192. } else { 102. + font * 1.15 };
+        if self.cleanup.active {
+            return self.cleanup.show(&mut child, rect, scan, self.live());
+        }
         let summary = band(rect, rect.top(), summary_height);
         let jump = self.summary(&child, summary, stacked, font);
         if jump.is_some() {
@@ -556,7 +576,20 @@ impl Tree {
             filter.left() - 12.
         };
         let explore = column(bar, right - 147., 147.);
-        let crumbs = column(bar, bar.left() + 124., explore.left() - bar.left() - 136.);
+        let cleanup = column(bar, explore.left() - 102., 94.);
+        if button(ui, cleanup, "cleanup", "Cleanup")
+            .on_hover_text("Review large files by time since last modification")
+            .clicked()
+        {
+            self.cleanup.active = true;
+            self.cleanup.sync(scan);
+            ui.ctx().request_repaint();
+        }
+        let crumbs = column(
+            bar,
+            bar.left() + 124.,
+            (cleanup.left() - bar.left() - 136.).max(0.),
+        );
         let path = scan.root.to_string_lossy();
         text(
             ui.painter(),

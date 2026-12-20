@@ -18,6 +18,9 @@ pub struct Progress {
 #[derive(Default)]
 struct Index {
     folders: Vec<Folder>,
+    // Only large files need extra metadata. Slots remain stable across removals.
+    large: Vec<(usize, usize)>,
+    modified: std::collections::HashMap<(usize, usize), u64>,
     totals: Totals,
     skipped: usize,
     // Only one DFS branch is active. Ignore its outstanding reads if it was recycled.
@@ -56,6 +59,19 @@ impl Folder {
     fn totals(&self, now: Totals) -> Totals {
         self.finished.unwrap_or_else(|| now.since(self.start))
     }
+}
+
+pub(super) const MIB: u64 = 1024 * 1024;
+const FILETIME_EPOCH: u64 = 116444736000000000;
+const TICKS_PER_DAY: u64 = 864000000000;
+
+#[derive(Clone)]
+pub(super) struct Candidate {
+    pub parent: usize,
+    pub slot: usize,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub days: u64,
 }
 
 impl Progress {
@@ -116,6 +132,11 @@ impl Progress {
             } else {
                 idx.totals.files += 1;
                 idx.totals.bytes += meta.len();
+                if meta.len() >= MIB && meta.last_write_time() != 0 {
+                    let slot = idx.folders[id].entries.len();
+                    idx.large.push((id, slot));
+                    idx.modified.insert((id, slot), meta.last_write_time());
+                }
                 None
             };
             // Never reorder this vector: its indices identify entries across refreshes.
@@ -208,6 +229,81 @@ impl Progress {
         rows.sort_unstable_by_key(|r| std::cmp::Reverse(r[1].as_u64()));
         json!({"session":session,"revision":revision,"live":live,"rows":rows,"bytes":totals.bytes,"files":totals.files,"dirs":totals.dirs,"ms":ms,"skipped":skipped})
     }
+    pub(super) fn candidates(
+        &self,
+        root: &Path,
+        cursor: &mut usize,
+        now: std::time::SystemTime,
+    ) -> Vec<Candidate> {
+        let ticks = FILETIME_EPOCH
+            + (now
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                / 100) as u64;
+        let idx = self.index.lock().unwrap();
+        let mut parts = Vec::new();
+        let mut results = Vec::new();
+        'file: for &(parent, slot) in &idx.large[*cursor..] {
+            let modified = idx.modified[&(parent, slot)];
+            let Some(entry) = &idx.folders[parent].entries[slot] else {
+                continue;
+            };
+            if modified > ticks {
+                continue;
+            }
+            parts.clear();
+            let mut folder = parent;
+            while let Some((ancestor, index)) = idx.folders[folder].parent {
+                let Some(dir) = &idx.folders[ancestor].entries[index] else {
+                    continue 'file;
+                };
+                parts.push(&*dir.name);
+                folder = ancestor;
+            }
+            let mut path = root.to_owned();
+            path.extend(parts.iter().rev());
+            path.push(&*entry.name);
+            results.push(Candidate {
+                parent,
+                slot,
+                path,
+                bytes: entry.size,
+                days: (ticks - modified) / TICKS_PER_DAY,
+            });
+        }
+        *cursor = idx.large.len();
+        results
+    }
+
+    // A file that changed after discovery may no longer be a cleanup candidate.
+    pub(super) fn recycle_target(
+        &self,
+        root: &Path,
+        parent: usize,
+        slot: usize,
+    ) -> Result<PathBuf, String> {
+        let path = self.target(root, parent, slot)?;
+        let expected = {
+            let idx = self.index.lock().unwrap();
+            let entry = idx.folders[parent].entries[slot]
+                .as_ref()
+                .ok_or("Item no longer exists")?;
+            if entry.folder.is_some() || entry.size < MIB {
+                return Ok(path);
+            }
+            idx.modified
+                .get(&(parent, slot))
+                .map(|&modified| (entry.size, modified))
+        };
+        if let Some((bytes, modified)) = expected {
+            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if meta.len() != bytes || meta.last_write_time() != modified {
+                return Err("File changed since the scan. Rescan before deleting.".into());
+            }
+        }
+        Ok(path)
+    }
     // Resolve only indexed entries and recheck their identities before file operations.
     pub fn target(&self, root: &Path, mut folder: usize, slot: usize) -> Result<PathBuf, String> {
         let idx = self.index.lock().unwrap();
@@ -243,6 +339,39 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_tracks_nested_files_and_rejects_stale_results() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("nested");
+        fs::create_dir(&dir).unwrap();
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let file = fs::File::create(dir.join("old")).unwrap();
+        file.set_len(MIB).unwrap();
+        file.set_modified(now - Duration::from_secs(180 * 86400))
+            .unwrap();
+        drop(file);
+        fs::write(dir.join("small"), b"tiny").unwrap();
+        let p = Progress::default();
+        p.walk(root).unwrap();
+        let mut cursor = 0;
+        let list = p.candidates(root, &mut cursor, now);
+        assert_eq!(list.len(), 1);
+        let hit = &list[0];
+        assert_eq!(hit.days, 180);
+        assert_eq!(hit.path, dir.join("old"));
+        assert!(p.candidates(root, &mut cursor, now).is_empty());
+        assert_eq!(
+            p.recycle_target(root, hit.parent, hit.slot).unwrap(),
+            hit.path
+        );
+        fs::write(&hit.path, b"changed").unwrap();
+        assert!(p.recycle_target(root, hit.parent, hit.slot).is_err());
+        p.remove(0, 0);
+        assert!(p.candidates(root, &mut 0, now).is_empty());
+    }
 
     #[test]
     fn subtracts_nested_items_once_and_preserves_sibling_slots() {

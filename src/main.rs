@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod chrome;
 mod dialogs;
+mod duplicates;
 mod home;
 mod items;
+mod review;
 mod scan;
 mod tree;
 mod update;
@@ -131,7 +133,8 @@ fn install_update(
 enum Event {
     Checked(Option<update::Release>),
     Downloaded(std::io::Result<tempfile::NamedTempFile>),
-    Recycled(Result<(), String>),
+    Recycling(usize, usize),
+    Recycled(usize, usize, Option<String>),
 }
 
 struct App {
@@ -205,18 +208,32 @@ impl App {
                     Err(error) => Some(Dialog::Message("Update failed", error.to_string())),
                 };
             }
-            Event::Recycled(result) => {
+            Event::Recycling(done, total) => {
+                if let Some((message, _)) = &mut self.recycling {
+                    *message = format!("{done} of {total} processed");
+                }
+            }
+            Event::Recycled(done, total, error) => {
                 if self.closing {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
-                let (name, _) = self.recycling.take().unwrap();
-                match result {
-                    Ok(()) => {
-                        self.tree.invalidate();
-                        self.toast =
-                            Some((format!("Moved to Recycle Bin  ·  {name}"), Instant::now()));
-                    }
-                    Err(error) => self.dialog = Some(Dialog::Message("Could not move item", error)),
+                self.recycling = None;
+                if done > 0 {
+                    self.tree.invalidate();
+                }
+                if let Some(error) = error {
+                    self.dialog = Some(Dialog::Message(
+                        "Cleanup incomplete",
+                        format!("{done} of {total} moved. {error}"),
+                    ));
+                } else {
+                    self.toast = Some((
+                        format!(
+                            "Moved to Recycle Bin  ·  {done} {}",
+                            if done == 1 { "file or folder" } else { "files" }
+                        ),
+                        Instant::now(),
+                    ));
                 }
             }
         }
@@ -232,6 +249,16 @@ impl App {
             return Ok(());
         }
         match action {
+            Action::Filters(filters) => self.dialog = Some(Dialog::Filters(filters)),
+            Action::Review(files) => {
+                let scan = self.scan.as_ref().unwrap();
+                self.dialog = Some(Dialog::Review(review::Review::new(
+                    ctx,
+                    scan.root.clone(),
+                    scan.progress.clone(),
+                    files,
+                )));
+            }
             Action::Pick => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_parent(window)
@@ -290,8 +317,54 @@ impl App {
         Ok(())
     }
 
+    fn recycle(&mut self, ctx: &Context, targets: Vec<(usize, usize)>, label: String) {
+        let scan = self.scan.as_ref().unwrap();
+        let root = scan.root.clone();
+        let progress = scan.progress.clone();
+        self.recycling = Some((label, Instant::now()));
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.background(ctx, move || {
+            let total = targets.len();
+            let mut moved = 0;
+            let mut failure = None;
+            let mut last = Instant::now();
+            for (i, (parent, slot)) in targets.into_iter().enumerate() {
+                let result = progress
+                    .recycle_target(&root, parent, slot)
+                    .and_then(|path| {
+                        items::action("recycle", &path, "")
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                        progress.remove(parent, slot);
+                        Ok(())
+                    });
+                match result {
+                    Ok(()) => moved += 1,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+                if last.elapsed() >= Duration::from_millis(100) {
+                    let _ = tx.send(Event::Recycling(i + 1, total));
+                    repaint.request_repaint();
+                    last = Instant::now();
+                }
+            }
+            Event::Recycled(moved, total, failure)
+        });
+    }
+
     fn command(&mut self, cmd: dialogs::Command, ctx: &Context) -> Result<(), String> {
         match cmd {
+            dialogs::Command::Apply(filters) => self.tree.cleanup.apply(filters),
+            dialogs::Command::Recycle(files) => {
+                let label = format!("{} selected files", files.len());
+                self.recycle(
+                    ctx,
+                    files.into_iter().map(|f| (f.parent, f.slot)).collect(),
+                    label,
+                );
+            }
             dialogs::Command::Install(release) => {
                 self.dialog = Some(Dialog::Downloading);
                 self.background(ctx, move || Event::Downloaded(release.download()));
@@ -300,16 +373,7 @@ impl App {
                 let scan = self.scan.as_ref().unwrap();
                 let (parent, slot) = (item.parent, item.slot);
                 if action == "recycle" {
-                    let root = scan.root.clone();
-                    let progress = scan.progress.clone();
-                    self.recycling = Some((item.name, Instant::now()));
-                    self.background(ctx, move || {
-                        Event::Recycled(progress.target(&root, parent, slot).and_then(|path| {
-                            items::action("recycle", &path, "")?;
-                            progress.remove(parent, slot);
-                            Ok(())
-                        }))
-                    });
+                    self.recycle(ctx, vec![(parent, slot)], item.name);
                 } else {
                     let path = scan.progress.target(&scan.root, parent, slot)?;
                     items::action(action, &path, &name)?;

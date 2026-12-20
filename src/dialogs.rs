@@ -24,6 +24,8 @@ impl Item {
 }
 
 pub enum Dialog {
+    Filters(crate::tree::cleanup::Filters),
+    Review(crate::review::Review),
     Menu(Item, Pos2),
     Confirm(Item),
     Properties(Item),
@@ -34,6 +36,8 @@ pub enum Dialog {
     Message(&'static str, String),
 }
 pub enum Command {
+    Apply(crate::tree::cleanup::Filters),
+    Recycle(Vec<crate::scan::Candidate>),
     File(Item, &'static str, String),
     Install(Release),
 }
@@ -198,6 +202,13 @@ impl Dialog {
     }
 
     pub fn show(mut self, ctx: &Context) -> (Option<Self>, Option<Command>) {
+        if let Self::Review(review) = &mut self {
+            return match review.show(ctx) {
+                None => (Some(self), None),
+                Some(files) if files.is_empty() => (None, None),
+                Some(files) => (None, Some(Command::Recycle(files))),
+            };
+        }
         if let Self::Menu(item, at) = self {
             return Self::menu(ctx, item, at);
         }
@@ -253,7 +264,11 @@ impl Dialog {
                     });
                     actions(ui,"Close","")
                 }
-                Self::Menu(..)=>unreachable!(),
+                Self::Filters(filters)=>{
+                    filters.show(ui);
+                    actions(ui,"Cancel","Apply filters")
+                }
+                Self::Menu(..)|Self::Review(_)=>unreachable!(),
             }
         });
         if !matches!(self, Self::Downloading)
@@ -263,6 +278,7 @@ impl Dialog {
         }
         if matches!(response.inner, Decision::Accept) {
             let cmd = match self {
+                Self::Filters(filters) => Command::Apply(filters),
                 Self::Update(release) => Command::Install(release),
                 Self::Rename(item, name) => Command::File(item, "rename", name),
                 Self::Confirm(item) => Command::File(item, "recycle", String::new()),

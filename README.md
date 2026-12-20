@@ -27,6 +27,14 @@ Blockscope keeps scan results in memory and creates no browser profile or settin
 | Track a deletion | Follow the item name and elapsed time while Windows moves it to the Recycle Bin. Your scan keeps running. |
 | Keep a partial result | Stop the scan. Rescan when you want fresh totals. |
 
+## Cleanup
+
+Select **Cleanup** in the results toolbar to review files across all subfolders. By default, the list shows files at least 100 MiB in size that have not been modified for 180 days. Last modified does not mean last used.
+
+- **Filters** lets you enter an exact size (1 MiB or more) and age in days, choose a file type, or exclude folders from this scan's cleanup results.
+- Click to select, Ctrl-click to toggle individual files, or Shift-click to select a range. **Review files** shows the selection before you confirm a move to the Recycle Bin. Double-click to review one file.
+- After scanning, **Duplicates** compares the contents of matching files on demand. Equal group numbers identify identical copies. Nothing is preselected. Keep a copy you trust; the displayed total includes every match, not guaranteed savings.
+
 ## Reading the numbers
 
 Sizes are logical file lengths, not allocated disk space. Shares are relative to the selected scan root. Hard links can be counted more than once; compressed and sparse files may occupy less space than shown. Inaccessible entries and reparse points, including directory junctions, are skipped rather than followed. The footer reports the skipped count.
