@@ -68,6 +68,7 @@ pub fn setup(cc: &eframe::CreationContext<'_>) {
         s.spacing.button_padding = vec2(12., 8.);
         s.spacing.item_spacing = vec2(8., 9.);
         let v = &mut s.visuals;
+        v.interact_cursor = Some(CursorIcon::PointingHand);
         v.window_fill = Color32::from_gray(10);
         v.panel_fill = Color32::BLACK;
         v.extreme_bg_color = Color32::BLACK;
@@ -195,7 +196,9 @@ pub fn header(ui: &mut Ui, status: &str) -> bool {
             bar.right_top() - vec2(150. - 50. * i as f32, 0.),
             vec2(50., 49.),
         );
-        let response = ui.interact(r, Id::new(("control", i)), Sense::click());
+        let response = ui
+            .interact(r, Id::new(("control", i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
         let color = if response.hovered() {
             p.rect_filled(
                 r,

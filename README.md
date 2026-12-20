@@ -8,7 +8,7 @@ A portable, native Rust disk usage analyzer for Windows. Find large folders in a
 
 </div>
 
-![Blockscope 0.2.0 for Windows showing the native, animated folder chooser](blockscope-0.2.0.png)
+![Blockscope for Windows showing the native, animated folder chooser](blockscope.png)
 
 ## Getting started
 
@@ -32,7 +32,7 @@ Blockscope keeps scan results in memory and creates no browser profile or settin
 
 Select **Cleanup** in the results toolbar to review files across all subfolders. By default, the list shows files at least 100 MiB in size that have not been modified for 180 days. Last modified does not mean last used.
 
-- **Filters** lets you enter an exact size (1 MiB or more) and age in days, choose a file type, or exclude folders from this scan's cleanup results.
+- **Filters** sets the minimum size in MiB or GiB, age in days, file type and excluded folders. The toolbar summarizes the active filters.
 - Click to select, Ctrl-click to toggle individual files, or Shift-click to select a range. **Review files** shows the selection before you confirm a move to the Recycle Bin. Double-click to review one file.
 - After scanning, **Duplicates** compares the contents of matching files on demand. Equal group numbers identify identical copies. Nothing is preselected. Keep a copy you trust; the displayed total includes every match, not guaranteed savings.
 
@@ -63,7 +63,7 @@ cargo test --locked --release
 cargo build --locked --release
 ```
 
-The portable executable is `target\release\blockscope.exe`. For releases, use a stable `vMAJOR.MINOR.PATCH` tag matching `Cargo.toml` and upload the executable as `Blockscope.exe`. The updater ignores prereleases and assets without a SHA-256 digest.
+The portable executable is `target\release\blockscope.exe`. For each release, build with a fresh `--target-dir` reserved for production. Launch the packaged executable from an empty folder, verify it opens directly to the folder chooser, and refresh `blockscope.png` from that window before committing. Use a stable `vMAJOR.MINOR.PATCH` tag matching `Cargo.toml` and upload the same executable as `Blockscope.exe`. Download and launch it again after publishing. The updater ignores prereleases and assets without a SHA-256 digest.
 
 ## License
 

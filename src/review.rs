@@ -289,6 +289,7 @@ impl Review {
                 matches!(self.states[i], State::Ready(_)),
                 Checkbox::without_text(&mut selected),
             )
+            .on_hover_cursor(CursorIcon::PointingHand)
             .changed()
         {
             self.select(i, selected);

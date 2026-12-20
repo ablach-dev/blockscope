@@ -66,7 +66,8 @@ impl Kind {
 
 #[derive(Clone)]
 pub(crate) struct Filters {
-    min_mib: u64,
+    min_size: u64,
+    gib: bool,
     min_days: u64,
     kind: Kind,
     excluded: Vec<PathBuf>,
@@ -75,7 +76,8 @@ pub(crate) struct Filters {
 impl Default for Filters {
     fn default() -> Self {
         Self {
-            min_mib: 100,
+            min_size: 100,
+            gib: false,
             min_days: 180,
             kind: Kind::All,
             excluded: Vec::new(),
@@ -84,8 +86,11 @@ impl Default for Filters {
     }
 }
 impl Filters {
+    fn min_mib(&self) -> u64 {
+        self.min_size * if self.gib { 1024 } else { 1 }
+    }
     fn accepts(&self, file: &Candidate) -> bool {
-        file.bytes >= self.min_mib * MIB
+        file.bytes >= self.min_mib() * MIB
             && file.days >= self.min_days
             && (self.kind == Kind::All || self.kind == Kind::of(&file.path))
             && !self.excluded.iter().any(|dir| {
@@ -96,37 +101,69 @@ impl Filters {
             })
     }
     pub(crate) fn show(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Cleanup filters");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new("Reset").frame(false))
-                    .on_hover_text("Restore default filters")
-                    .clicked()
-                {
-                    *self = Self {
-                        root: std::mem::take(&mut self.root),
-                        ..Default::default()
-                    };
-                }
-            });
-        });
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 36.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.heading("Cleanup filters");
+                // Match the smaller button text to the heading baseline.
+                let reset = ui.available_rect_before_wrap().translate(vec2(0., 4.));
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(reset)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
+                        if ui
+                            .add(egui::Button::new("Reset").frame(false))
+                            .on_hover_text("Restore default filters")
+                            .clicked()
+                        {
+                            *self = Self {
+                                root: std::mem::take(&mut self.root),
+                                ..Default::default()
+                            };
+                        }
+                    },
+                );
+            },
+        );
         ui.separator();
         let field = vec2(210., 36.);
         let label = |ui: &mut Ui, title: &str| {
             let (r, _) = ui.allocate_exact_size(vec2(182., 36.), Sense::hover());
             text(ui.painter(), r, Align2::LEFT_CENTER, title, 16., INK);
         };
-        for (title, value, range, unit) in [
-            ("Minimum size", &mut self.min_mib, 1..=100_000_000, " MiB"),
-            ("Unchanged for", &mut self.min_days, 0..=100_000, " days"),
-        ] {
-            ui.horizontal(|ui| {
-                label(ui, title);
-                ui.add_sized(field, egui::DragValue::new(value).range(range).suffix(unit))
-                    .on_hover_text("Click to type an exact value");
-            });
-        }
+        ui.horizontal(|ui| {
+            label(ui, "Minimum size");
+            ui.spacing_mut().interact_size.y = field.y;
+            let units = 86.;
+            ui.add_sized(
+                vec2(field.x - units - ui.spacing().item_spacing.x, field.y),
+                egui::DragValue::new(&mut self.min_size).range(1..=100_000_000),
+            )
+            .on_hover_text("Click to type an exact value");
+            egui::ComboBox::from_id_salt("size_unit")
+                .width(units)
+                .selected_text(if self.gib { "GiB" } else { "MiB" })
+                .show_ui(ui, |ui| {
+                    for (gib, title) in [(false, "MiB"), (true, "GiB")] {
+                        ui.selectable_value(&mut self.gib, gib, title)
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                })
+                .response
+                .on_hover_cursor(CursorIcon::PointingHand);
+        });
+        ui.horizontal(|ui| {
+            label(ui, "Unchanged for");
+            ui.add_sized(
+                field,
+                egui::DragValue::new(&mut self.min_days)
+                    .range(0..=100_000)
+                    .suffix(" days"),
+            )
+            .on_hover_text("Click to type an exact value");
+        });
         ui.horizontal(|ui| {
             label(ui, "File type");
             ui.spacing_mut().interact_size.y = field.y;
@@ -135,9 +172,12 @@ impl Filters {
                 .selected_text(Kind::OPTIONS[self.kind as usize].1)
                 .show_ui(ui, |ui| {
                     for (kind, title) in Kind::OPTIONS {
-                        ui.selectable_value(&mut self.kind, kind, title);
+                        ui.selectable_value(&mut self.kind, kind, title)
+                            .on_hover_cursor(CursorIcon::PointingHand);
                     }
-                });
+                })
+                .response
+                .on_hover_cursor(CursorIcon::PointingHand);
         });
         ui.horizontal(|ui| {
             label(ui, "Excluded folders");
@@ -381,34 +421,7 @@ impl Cleanup {
         let controls = band(rect, top.bottom() + 12., if narrow { 91. } else { 58. });
         panel(p, controls);
         let row = band(controls.shrink2(vec2(14., 0.)), controls.top() + 11., 36.);
-        let before = (self.filters.min_mib, self.filters.min_days, self.oldest);
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(row)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                ui.spacing_mut().interact_size.y = row.height();
-                ui.label("At least");
-                egui::ComboBox::from_id_salt("minimum_size")
-                    .width(105.)
-                    .selected_text(threshold(self.filters.min_mib))
-                    .show_ui(ui, |ui| {
-                        for n in [1, 10, 50, 100, 250, 500, 1024, 5120, 10240] {
-                            ui.selectable_value(&mut self.filters.min_mib, n, threshold(n));
-                        }
-                    });
-                ui.add_space(8.);
-                ui.label("Unchanged for");
-                egui::ComboBox::from_id_salt("minimum_age")
-                    .width(116.)
-                    .selected_text(age(self.filters.min_days))
-                    .show_ui(ui, |ui| {
-                        for days in [0, 30, 90, 180, 365, 730, 1095] {
-                            ui.selectable_value(&mut self.filters.min_days, days, age(days));
-                        }
-                    });
-            },
-        );
+        let was_oldest = self.oldest;
         let side = if narrow {
             band(row, row.bottom() + 6., 30.)
         } else {
@@ -473,37 +486,31 @@ impl Cleanup {
             }
             ui.ctx().request_repaint();
         }
-        let note = side
-            .with_min_x(if narrow {
-                side.left()
-            } else {
-                side.left() + 461.
-            })
-            .with_max_x(dup.left() - 10.);
-        let note_text = if custom {
-            let kind = Kind::OPTIONS
-                .iter()
-                .find(|(kind, _)| *kind == self.filters.kind)
-                .unwrap()
-                .1;
-            if self.filters.excluded.is_empty() {
-                kind.to_owned()
-            } else {
-                format!("{kind}  ·  {} excluded", self.filters.excluded.len())
-            }
-        } else if note.width() > 295. {
-            "Ctrl / Shift to select multiple files".into()
+        let summary_rect = if narrow {
+            row
         } else {
-            "Ctrl / Shift".into()
+            row.with_max_x(dup.left() - 12.)
         };
-        text(
-            ui.painter(),
-            note,
-            Align2::LEFT_CENTER,
-            note_text,
-            14.,
-            MUTED,
+        let mut summary = format!(
+            "{}  ·  At least {}  ·  {}",
+            Kind::OPTIONS[self.filters.kind as usize].1,
+            threshold(self.filters.min_mib()),
+            age(self.filters.min_days)
         );
+        if !self.filters.excluded.is_empty() {
+            summary.push_str(&format!("  ·  {} excluded", self.filters.excluded.len()));
+        }
+        if text(
+            ui.painter(),
+            summary_rect,
+            Align2::LEFT_CENTER,
+            &summary,
+            15.,
+            INK,
+        ) {
+            ui.interact(summary_rect, ui.id().with("summary"), Sense::hover())
+                .on_hover_text(summary);
+        }
         let header = band(rect, controls.bottom() + 12., 38.);
         ui.painter().rect_filled(header, 0, Color32::from_gray(23));
         let right = header.right() - 19.;
@@ -541,11 +548,7 @@ impl Cleanup {
                 },
             );
         }
-        if (before.0, before.1) != (self.filters.min_mib, self.filters.min_days) {
-            self.reset_view();
-            ui.ctx().request_repaint();
-        }
-        if before.2 != self.oldest {
+        if was_oldest != self.oldest {
             self.filter();
             self.reset_scroll = true;
         }
@@ -698,7 +701,10 @@ fn age(days: u64) -> String {
     if days == 0 {
         "Any age".into()
     } else {
-        format!("{days} {}", if days == 1 { "day" } else { "days" })
+        format!(
+            "Unchanged for {days} {}",
+            if days == 1 { "day" } else { "days" }
+        )
     }
 }
 
@@ -739,7 +745,7 @@ mod tests {
         c.select(2, false, true);
         assert_eq!(c.selected_bytes, 336 * MIB);
         c.apply(Filters {
-            min_mib: 111,
+            min_size: 111,
             min_days: 202,
             kind: Kind::Videos,
             excluded: vec!["a".into()],
@@ -756,6 +762,28 @@ mod tests {
         assert_eq!(c.matches, [3, 2]);
         assert!(matches!(Kind::of(Path::new("A/VIDEO.MP4")), Kind::Videos));
         assert_eq!(threshold(1500), "1500 MiB");
+    }
+
+    #[test]
+    fn size_units_include_the_exact_threshold() {
+        let mut filter = Filters {
+            min_size: 1,
+            gib: true,
+            ..Default::default()
+        };
+        let mut file = Candidate {
+            parent: 0,
+            slot: 0,
+            path: "movie.mkv".into(),
+            bytes: 1024 * MIB - 1,
+            days: 200,
+        };
+        assert!(!filter.accepts(&file));
+        file.bytes += 1;
+        assert!(filter.accepts(&file));
+        filter.gib = false;
+        file.bytes = MIB;
+        assert!(filter.accepts(&file));
     }
     #[test]
     fn ranks_only_files_meeting_both_thresholds() {

@@ -107,6 +107,9 @@ fn menu_row(ui: &mut Ui, label: &str, allowed: bool, delete: bool) -> bool {
             Sense::hover()
         },
     );
+    if allowed && b.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     if allowed && (b.hovered() || b.has_focus()) {
         ui.painter().rect_filled(rect, 0., Color32::from_gray(36));
     }
@@ -414,7 +417,8 @@ impl Dialog {
                                     .iter()
                                     .enumerate()
                             {
-                                ui.selectable_value(page, idx, *label);
+                                ui.selectable_value(page, idx, *label)
+                                    .on_hover_cursor(CursorIcon::PointingHand);
                             }
                         });
                         let text = [
