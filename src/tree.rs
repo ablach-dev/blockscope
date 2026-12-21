@@ -780,9 +780,10 @@ impl Tree {
         };
         let explore_width = if compact { 84. } else { 147. };
         let explore = column(bar, right - explore_width, explore_width);
-        let cleanup = column(bar, explore.left() - 102., 94.);
+        let cleanup = column(bar, explore.left() - 106., 98.);
+        ui.painter().rect_filled(cleanup, 0, TRACK);
         if button(ui, cleanup, "cleanup", "Cleanup")
-            .on_hover_text("Review large files by time since last modification")
+            .on_hover_text("Review large or unused files before choosing what to remove")
             .clicked()
         {
             self.cleanup.active = true;

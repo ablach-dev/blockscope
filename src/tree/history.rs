@@ -205,6 +205,48 @@ pub(super) struct History {
     confirm: bool,
 }
 
+fn history_popup<T>(
+    ui: &Ui,
+    anchor: &egui::Response,
+    content: impl FnOnce(&mut Ui) -> T,
+) -> Option<T> {
+    let id = anchor.id.with("popup");
+    if anchor.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    egui::popup_below_widget(
+        ui,
+        id,
+        anchor,
+        egui::PopupCloseBehavior::CloseOnClick,
+        content,
+    )
+}
+
+fn step_button(ui: &Ui, rect: Rect, direction: f32, enabled: bool) -> bool {
+    let clicked = if enabled {
+        button(ui, rect, ("history_step", direction < 0.), "").clicked()
+    } else {
+        border(ui.painter(), rect, LINE);
+        false
+    };
+    path(
+        ui.painter(),
+        rect.center(),
+        if enabled {
+            WHITE
+        } else {
+            Color32::from_gray(72)
+        },
+        &[
+            (-3. * direction, -5.),
+            (2. * direction, 0.),
+            (-3. * direction, 5.),
+        ],
+    );
+    clicked
+}
+
 impl History {
     fn children(root: &Folder) -> Children {
         root.entries
@@ -323,13 +365,14 @@ impl History {
         self.poll();
         let top = band(rect, rect.top() + 4., 32.);
         let clear = column(top, top.right() - 116., 116.);
-        let title = top.with_max_x(clear.left() - 10.);
+        let line = band(rect, top.bottom() + 8., 32.);
+        let more = column(line, line.right() - 34., 34.);
         let p = ui.painter();
         if self.confirm {
             let cancel = column(top, clear.left() - 90., 82.);
             text(
                 p,
-                title.with_max_x(cancel.left() - 8.),
+                top.with_max_x(cancel.left() - 8.),
                 Align2::LEFT_CENTER,
                 "Clear saved scans for all locations?",
                 16.,
@@ -344,17 +387,24 @@ impl History {
             }
         } else {
             let root = scan.root.to_string_lossy();
-            if text(p, title, Align2::LEFT_CENTER, root.as_ref(), 17., WHITE) {
-                ui.interact(title, ui.id().with("history_root"), Sense::hover())
+            if text(p, top, Align2::LEFT_CENTER, root.as_ref(), 17., WHITE) {
+                ui.interact(top, ui.id().with("history_root"), Sense::hover())
                     .on_hover_text(root.as_ref());
             }
-            if self.preview_at.is_none()
-                && (self.error.is_some() || !self.runs.is_empty())
-                && button(ui, clear, "clear_history", "Clear history")
-                    .on_hover_text("Delete all locally saved scan summaries, including this scan")
-                    .clicked()
-            {
-                self.confirm = true;
+            if self.preview_at.is_none() && (self.error.is_some() || !self.runs.is_empty()) {
+                let menu = button(ui, more, "history_options", "");
+                for x in [-6., 0., 6.] {
+                    p.circle_filled(more.center() + vec2(x, 0.), 1.6, INK);
+                }
+                if history_popup(ui, &menu, |ui| {
+                    ui.set_width(148.);
+                    ui.button("Clear history…")
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                }) == Some(true)
+                {
+                    self.confirm = true;
+                }
             }
         }
         let body = rect.with_min_y(top.bottom() + 8.);
@@ -370,11 +420,10 @@ impl History {
             }
             return None;
         };
-        let line = band(body, body.top(), 30.);
         if self.runs.len() == 1 {
             text(
                 p,
-                line,
+                line.with_max_x(more.left() - 8.),
                 Align2::LEFT_CENTER,
                 if self.preview_at.is_some() {
                     format!("Scanning  ·  {} so far", size(now.bytes))
@@ -403,13 +452,42 @@ impl History {
             return None;
         }
         let mut baseline = self.baseline;
-        let older = column(line, line.right() - 154., 73.);
-        let newer = column(line, line.right() - 73., 73.);
-        if baseline + 1 < self.runs.len() && button(ui, older, "older_scan", "Older").clicked() {
+        let older = column(line, line.left(), 34.);
+        let date = column(line, older.right(), 210.);
+        let newer = column(line, date.right(), 34.);
+        let last = self.runs.len() - 1;
+        if step_button(ui, older, -1., baseline < last) {
             baseline += 1;
         }
-        if baseline > 1 && button(ui, newer, "newer_scan", "Newer").clicked() {
+        if step_button(ui, newer, 1., baseline > 1) {
             baseline -= 1;
+        }
+        let select = button(ui, date, "history_date", "");
+        path(
+            p,
+            date.right_center() - vec2(15., 0.),
+            MUTED,
+            &[(-4., -2.), (0., 2.), (4., -2.)],
+        );
+        if let Some(Some(index)) = history_popup(ui, &select, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(164.)
+                .show(ui, |ui| {
+                    let mut chosen = None;
+                    for (i, run) in self.runs.iter().enumerate().skip(1) {
+                        if ui
+                            .selectable_label(i == baseline, &run.time)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            chosen = Some(i);
+                        }
+                    }
+                    chosen
+                })
+                .inner
+        }) {
+            baseline = index;
         }
         let reset = baseline != self.baseline;
         if reset {
@@ -420,16 +498,21 @@ impl History {
         let then = &self.runs[baseline];
         text(
             p,
-            line.with_max_x(older.left() - 6.),
+            date.with_min_x(date.left() + 10.)
+                .with_max_x(date.right() - 26.),
             Align2::LEFT_CENTER,
-            format!(
-                "Compared with {}  ·  {} of {}",
-                then.time,
-                baseline,
-                self.runs.len() - 1
-            ),
+            &then.time,
             15.,
             INK,
+        );
+        text(
+            p,
+            line.with_min_x(newer.right() + 12.)
+                .with_max_x(more.left() - 8.),
+            Align2::LEFT_CENTER,
+            format!("{baseline} of {last}"),
+            14.,
+            MUTED,
         );
         let summary = band(body, line.bottom() + 3., 30.);
         let totals = if self.preview_at.is_some() {

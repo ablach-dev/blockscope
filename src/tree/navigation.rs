@@ -73,7 +73,6 @@ impl Tree {
                 }
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    response.on_hover_text(format!("{title}    Ctrl+{}", idx + 1));
                 }
             } else {
                 response.on_hover_text("Available after a successful scan");

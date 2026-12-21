@@ -23,7 +23,7 @@ Switch views at any time with the tabs or **Ctrl+1** through **Ctrl+5**. Results
 - **Largest files** ranks the 500 biggest files across subfolders.
 - **File types** groups files by extension. Click a type to see its largest files, then **Back** to return.
 
-**History** compares the current completed scan with previous scans of the same location. **Older** and **Newer** change the comparison. The last 16 completed scans across all locations are stored locally, with totals and up to 512 of each scan’s largest top-level items. Unknown means an entry may have been skipped or outside that limit. Stopped scans are not saved. **Clear history** removes saved summaries for all locations.
+**History** compares your scan with previous scans of the same location. Use the arrows to step through saved scans or click the date to choose one. During scanning, partial folder sizes are marked **Pending** rather than reported as losses. The last 16 completed scans across all locations are stored locally, with totals and up to 512 of each scan’s largest top-level items. Unknown means an entry may have been skipped or outside that limit. Stopped scans are not saved. Choose **Clear history** from the three-dot menu to remove saved summaries for all locations.
 
 | To | Do this |
 | --- | --- |
