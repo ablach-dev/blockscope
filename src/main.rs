@@ -23,6 +23,35 @@ use std::{
 };
 use tree::Action;
 
+fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Blockscope"))
+}
+
+fn preferences() -> Value {
+    data_dir()
+        .and_then(|dir| std::fs::read(dir.join("preferences.json")).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn dimensions(prefs: &Value) -> Vec2 {
+    let dim = |key: &str, default: f32, min: f32| {
+        prefs[key]
+            .as_f64()
+            .map(|x| (x as f32).clamp(min, 16384.))
+            .unwrap_or(default)
+    };
+    vec2(dim("width", 1240., 650.), dim("height", 840., 480.))
+}
+
+fn dropped_folder(files: &[DroppedFile]) -> Result<Option<PathBuf>, &'static str> {
+    match files {
+        [] => Ok(None),
+        [file] if file.path.as_ref().is_some_and(|p| p.is_dir()) => Ok(file.path.clone()),
+        _ => Err("Drop one folder or drive to start a scan."),
+    }
+}
+
 struct Scan {
     started: Instant,
     root: PathBuf,
@@ -138,6 +167,7 @@ enum Event {
 }
 
 struct App {
+    dimensions: Vec2,
     scan: Option<Scan>,
     session: u64,
     tree: tree::Tree,
@@ -151,13 +181,15 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        chrome::setup(cc);
+    fn new(cc: &eframe::CreationContext<'_>, prefs: Value) -> Self {
+        let dimensions = dimensions(&prefs);
+        chrome::setup(cc, dimensions);
         let (tx, rx) = mpsc::channel();
         let app = Self {
+            dimensions,
             scan: None,
             session: 0,
-            tree: tree::Tree::default(),
+            tree: tree::Tree::from_preferences(&prefs),
             dialog: None,
             release: None,
             recycling: None,
@@ -181,7 +213,7 @@ impl App {
 
     fn reset(&mut self, path: Option<PathBuf>) {
         self.session += 1;
-        self.tree = tree::Tree::default();
+        self.tree = tree::Tree::from_preferences(&self.tree.preferences());
         self.scan = path.map(|root| Scan::new(root, self.session));
         self.toast = None;
     }
@@ -249,6 +281,20 @@ impl App {
             return Ok(());
         }
         match action {
+            Action::Copy(items) => {
+                items::copy_files(&items)?;
+                self.toast = Some((
+                    format!(
+                        "Copied {} to the clipboard",
+                        if items.len() == 1 {
+                            "1 item".to_owned()
+                        } else {
+                            format!("{} items", items.len())
+                        }
+                    ),
+                    Instant::now(),
+                ));
+            }
             Action::Batch(items, delete) => {
                 self.dialog = Some(if delete {
                     Dialog::BatchConfirm(items)
@@ -297,8 +343,9 @@ impl App {
                 name,
                 bytes,
                 files,
-                delete,
+                intent,
             } => {
+                use tree::ItemAction;
                 let scan = self.scan.as_ref().unwrap();
                 let path = scan.progress.target(&scan.root, parent, slot)?;
                 let info = items::action("details", &path, "")?;
@@ -310,14 +357,21 @@ impl App {
                     files,
                     info,
                 };
-                self.dialog = Some(if delete && item.protection().is_none() {
-                    Dialog::Confirm(item)
-                } else {
-                    Dialog::Menu(
+                self.dialog = Some(match intent {
+                    ItemAction::Menu => Dialog::Menu(
                         item,
                         ctx.pointer_interact_pos()
                             .unwrap_or(ctx.screen_rect().center()),
-                    )
+                    ),
+                    ItemAction::Properties => Dialog::Properties(item),
+                    ItemAction::Rename | ItemAction::Delete if item.protection().is_some() => {
+                        return Err(item.protection().unwrap().into());
+                    }
+                    ItemAction::Delete => Dialog::Confirm(item),
+                    ItemAction::Rename => {
+                        let name = item.name.clone();
+                        Dialog::Rename(item, name)
+                    }
                 });
             }
         }
@@ -398,6 +452,25 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        let Some(dir) = data_dir() else { return };
+        let mut prefs = self.tree.preferences();
+        prefs["width"] = json!(self.dimensions.x);
+        prefs["height"] = json!(self.dimensions.y);
+        let save = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            let file = tempfile::NamedTempFile::new_in(&dir)?;
+            serde_json::to_writer(file.as_file(), &prefs)?;
+            file.persist(dir.join("preferences.json"))?;
+            Ok(())
+        };
+        if let Err(e) = save() {
+            eprintln!("Cannot save preferences: {e}");
+        }
+    }
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         [0., 0., 0., 1.]
@@ -410,7 +483,28 @@ impl eframe::App for App {
             self.dialog = self.release.take().map(Dialog::Update);
         }
         let mut close = ctx.input(|i| i.viewport().close_requested());
+        if let Some(size) = ctx.input(|i| {
+            let v = i.viewport();
+            v.inner_rect.map(|r| r.size()).filter(|s| {
+                v.maximized != Some(true) && v.minimized != Some(true) && s.x >= 650. && s.y >= 480.
+            })
+        }) {
+            self.dimensions = size;
+        }
         let mut action = None;
+        let interactive = self.dialog.is_none() && self.recycling.is_none();
+        if interactive {
+            match ctx.input(|i| dropped_folder(&i.raw.dropped_files)) {
+                Ok(Some(path)) => self.reset(Some(path)),
+                Err(msg) => self.toast = Some((msg.into(), Instant::now())),
+                Ok(None) => {}
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
+                action = Some(Action::Pick);
+            } else if self.scan.is_some() && ctx.input(|i| i.key_pressed(Key::F5)) {
+                action = Some(Action::Refresh);
+            }
+        }
         CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
@@ -429,8 +523,16 @@ impl eframe::App for App {
                     bounds.min + vec2(margin, 70.),
                     bounds.max - vec2(margin, if home { 112. } else { 45. }),
                 );
+                if self.dialog.is_some() {
+                    ui.disable();
+                }
                 let footer = if let Some(scan) = &mut self.scan {
-                    ui.push_id(self.session, |ui| action = self.tree.show(ui, rect, scan));
+                    ui.push_id(self.session, |ui| {
+                        let next = self.tree.show(ui, rect, scan);
+                        if action.is_none() {
+                            action = next;
+                        }
+                    });
                     self.tree.footer()
                 } else {
                     if home::show(ui, rect)
@@ -440,6 +542,23 @@ impl eframe::App for App {
                     }
                     String::new()
                 };
+                if interactive && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                    let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("folder drop")));
+                    p.rect_filled(rect, 0., Color32::from_black_alpha(225));
+                    p.rect_stroke(
+                        rect,
+                        0.,
+                        Stroke::new(1_f32, Color32::WHITE),
+                        StrokeKind::Inside,
+                    );
+                    p.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Drop a folder or drive to scan",
+                        FontId::proportional(22.),
+                        Color32::WHITE,
+                    );
+                }
                 if chrome::footer(ui, rect, &footer) && self.dialog.is_none() {
                     self.dialog = Some(Dialog::License(0));
                 }
@@ -493,13 +612,55 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(test)]
+mod application_tests {
+    use super::*;
+    #[test]
+    fn only_one_directory_can_replace_a_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dropped = DroppedFile {
+            path: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(dropped_folder(&[]), Ok(None));
+        assert_eq!(
+            dropped_folder(std::slice::from_ref(&dropped)),
+            Ok(dropped.path.clone())
+        );
+        assert!(dropped_folder(&[dropped.clone(), dropped.clone()]).is_err());
+        let file = dir.path().join("example");
+        std::fs::write(&file, b"").unwrap();
+        dropped.path = Some(file);
+        assert!(dropped_folder(&[dropped]).is_err());
+        assert!(dropped_folder(&[DroppedFile::default()]).is_err());
+    }
+
+    #[test]
+    fn preferences_preserve_units_and_do_not_restore_scan_paths() {
+        let p = json!({"width":1024,"height":720,"sort_name":true,"ascending":true,"cleanup":{"size":5,"days":20,"gib":true,"kind":"Videos","oldest":true}});
+        let saved = tree::Tree::from_preferences(&p).preferences();
+        assert_eq!(saved["cleanup"], p["cleanup"]);
+        assert_eq!(saved["sort_name"], true);
+        assert_eq!(saved["ascending"], true);
+        assert_eq!(dimensions(&p), vec2(1024., 720.));
+        let bad = json!({"width":-1,"height":100,"cleanup":{"size":u64::MAX,"days":999999,"kind":"unknown","excluded":["D:/files"]}});
+        assert_eq!(dimensions(&bad), vec2(650., 480.));
+        assert_eq!(
+            tree::Tree::from_preferences(&bad).preferences(),
+            tree::Tree::default().preferences()
+        );
+    }
+}
+
 fn main() -> eframe::Result {
+    let prefs = preferences();
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Blockscope")
             .with_decorations(false)
             .with_icon(app_icon())
-            .with_inner_size([1240., 840.])
+            .with_drag_and_drop(true)
+            .with_inner_size(dimensions(&prefs))
             .with_min_inner_size([650., 480.]),
         persist_window: false,
         ..Default::default()
@@ -507,6 +668,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Blockscope",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, prefs)))),
     )
 }

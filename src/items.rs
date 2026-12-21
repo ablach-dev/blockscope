@@ -155,6 +155,18 @@ fn valid_name(name: &str) -> bool {
                 .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
         })
 }
+pub(crate) fn copy_files(items: &[crate::tree::BatchItem]) -> Result<(), String> {
+    let paths = items
+        .iter()
+        .map(|item| item.path.to_str().ok_or("Unsupported path"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let _clipboard = Clipboard::new_attempts(10).map_err(|e| e.to_string())?;
+    raw::empty().map_err(|e| e.to_string())?;
+    formats::FileList
+        .write_clipboard(paths.as_slice())
+        .map_err(|e| e.to_string())
+}
+
 pub fn action(route: &str, item: &Path, name: &str) -> Result<Value, String> {
     let path = item.to_str().ok_or("Unsupported path")?;
     match route {

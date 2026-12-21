@@ -12,7 +12,12 @@ use std::{
 };
 
 pub(crate) mod cleanup;
+mod history;
+mod navigation;
+mod stats;
+mod treemap;
 use cleanup::Cleanup;
+use navigation::View;
 const PAGE: usize = 200;
 const ROW: f32 = 37.;
 const HEAD: f32 = 38.;
@@ -25,7 +30,15 @@ const PANEL: Color32 = Color32::from_gray(10);
 const TRACK: Color32 = Color32::from_gray(36);
 const PALETTE: [u8; 7] = [250, 188, 145, 214, 115, 163, 102];
 
+pub enum ItemAction {
+    Menu,
+    Delete,
+    Rename,
+    Properties,
+}
+
 pub enum Action {
+    Copy(Vec<BatchItem>),
     Batch(Vec<BatchItem>, bool),
     Review(Vec<crate::scan::Candidate>),
     Filters(cleanup::Filters),
@@ -40,7 +53,7 @@ pub enum Action {
         name: String,
         bytes: u64,
         files: Option<u64>,
-        delete: bool,
+        intent: ItemAction,
     },
 }
 
@@ -187,6 +200,12 @@ fn row_key(line: &Line, folders: &HashMap<usize, Folder>) -> Option<(usize, usiz
 
 #[derive(Default)]
 pub struct Tree {
+    view: View,
+    history: history::History,
+    recorded: bool,
+    analysis: stats::Stats,
+    treemap: treemap::Treemap,
+    current: Option<(usize, usize)>,
     stats: Value,
     updated: Option<Instant>,
     folders: HashMap<usize, Folder>,
@@ -204,6 +223,9 @@ pub struct Tree {
 
 impl Tree {
     pub fn invalidate(&mut self) {
+        self.analysis = Default::default();
+        self.treemap = Default::default();
+        self.current = None;
         self.updated = None;
         self.cleanup.clear_results();
         self.selected.clear();
@@ -216,6 +238,14 @@ impl Tree {
                 "{} matching files  ·  {} indexed  ·  {} skipped",
                 number(self.cleanup.matches.len() as u64),
                 number(self.stat("files")),
+                number(self.stat("skipped"))
+            );
+        }
+        if self.view != View::Tree {
+            return format!(
+                "{} files  ·  {}  ·  {} skipped",
+                number(self.stat("files")),
+                size(self.stat("bytes")),
                 number(self.stat("skipped"))
             );
         }
@@ -238,6 +268,8 @@ impl Tree {
     }
 
     fn refresh(&mut self, scan: &mut Scan) {
+        self.analysis.dirty = true;
+        self.treemap.dirty = true;
         self.folders.clear();
         self.stats = scan.view(0);
         if self.cleanup.active {
@@ -345,18 +377,51 @@ impl Tree {
                 .id_salt(("results", self.stat("session"))),
         );
         child.set_clip_rect(ui.clip_rect().intersect(rect));
+        if !self.recorded && !self.live() && !scan.stopped && scan.error.is_none() {
+            self.recorded = true;
+            self.history.record(
+                scan,
+                ui.ctx(),
+                &self.folders[&0],
+                self.stat("bytes"),
+                self.stat("skipped"),
+            );
+        }
+        if self.cleanup.active {
+            return self.cleanup.show(&mut child, rect, scan, self.live());
+        }
+        let rect = self.navigation(&mut child, rect, scan);
+        if self.live() && self.view == View::History {
+            self.history.preview(
+                scan,
+                ui.ctx(),
+                &self.folders[&0],
+                self.stat("bytes"),
+                self.stat("skipped"),
+                self.updated.unwrap(),
+            );
+        }
+        let mut child = child.new_child(UiBuilder::new().id_salt(self.view).max_rect(rect));
+        child.set_clip_rect(rect);
+        match self.view {
+            View::Tree => {}
+            View::History => return self.history.show(&mut child, rect, scan),
+            View::Treemap => return self.treemap.show(&mut child, rect, scan),
+            View::Largest | View::Types => {
+                return self
+                    .analysis
+                    .show(&mut child, rect, scan, self.view == View::Types);
+            }
+        }
         let width = ui.ctx().screen_rect().width();
-        let narrow = width <= 720.;
-        let stacked = narrow && rect.height() >= 480.;
+        let narrow = width <= 820.;
+        let stacked = narrow && rect.height() >= 510.;
         let font = if narrow && !stacked {
             18.
         } else {
             (width * 0.023).clamp(22., 31.)
         };
         let summary_height = if stacked { 192. } else { 102. + font * 1.15 };
-        if self.cleanup.active {
-            return self.cleanup.show(&mut child, rect, scan, self.live());
-        }
         let summary = band(rect, rect.top(), summary_height);
         let jump = self.summary(&child, summary, stacked, font);
         if jump.is_some() {
@@ -368,7 +433,7 @@ impl Tree {
             summary.bottom() + 14.,
             if stacked { 109. } else { 63. },
         );
-        let (action, filtered) = self.toolbar(&mut child, toolbar, scan, stacked);
+        let (mut action, filtered) = self.toolbar(&mut child, toolbar, scan, stacked);
         let header = band(rect, toolbar.bottom(), HEAD);
         let columns = Columns::new(header, narrow);
         let sorted = columns.heading(&child, header, &mut self.sort);
@@ -396,6 +461,13 @@ impl Tree {
         // Only rows participate in scroll layout. The toolbar's text edit moves
         // its own cursor and must not contribute to the height of the list.
         let list = rect.with_min_y(header.bottom());
+        let mut reveal = None;
+        if action.is_none()
+            && child.is_enabled()
+            && !child.memory(|m| m.has_focus(child.id().with("filter")))
+        {
+            (action, reveal) = self.shortcuts(&child, scan);
+        }
         let mut rows = child.new_child(UiBuilder::new().max_rect(list));
         rows.set_clip_rect(child.clip_rect().intersect(list));
         egui::ScrollArea::vertical()
@@ -403,6 +475,9 @@ impl Tree {
             .show_viewport(&mut rows, |ui, _| {
                 let content = ui.max_rect();
                 let start = content.top();
+                if let Some(n) = reveal {
+                    ui.scroll_to_rect(band(content, start + n as f32 * ROW, ROW), None);
+                }
                 if let Some(id) = jump {
                     if let Some(index) = self.lines.iter().position(|line| match line.row {
                         Row::Item(i) if line.parent == 0 => {
@@ -481,6 +556,7 @@ impl Tree {
 
     fn select_row(&mut self, n: usize, ctrl: bool, shift: bool) {
         let key = row_key(&self.lines[n], &self.folders).unwrap();
+        self.current = Some(key);
         if !ctrl {
             self.selected.clear();
         }
@@ -505,7 +581,7 @@ impl Tree {
         self.update_selection();
     }
 
-    fn batch(&self, scan: &Scan, delete: bool) -> Action {
+    fn targets(&self, scan: &Scan) -> Vec<BatchItem> {
         let mut paths = vec![scan.root.clone()];
         let mut targets = Vec::new();
         let mut covered = None;
@@ -529,7 +605,7 @@ impl Tree {
                 paths.push(paths[line.depth].join(&e.name));
             }
         }
-        Action::Batch(targets, delete)
+        targets
     }
 
     fn rows(
@@ -546,20 +622,6 @@ impl Tree {
         let mut changed = false;
         let mut selected = None;
         let mut click = None;
-        let delete_pressed = ui.is_enabled()
-            && ui.input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Key {
-                            key: egui::Key::Delete,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        }
-                    )
-                })
-            });
         if ui.is_enabled()
             && ui.input(|i| {
                 i.key_pressed(egui::Key::Escape)
@@ -572,6 +634,7 @@ impl Tree {
         {
             self.selected.clear();
             self.anchor = None;
+            self.current = None;
         }
         for n in first..last.min(self.lines.len()) {
             let rect = band(content, start + n as f32 * ROW, ROW).shrink2(vec2(1., 0.));
@@ -604,11 +667,9 @@ impl Tree {
                     let expanded = entry.folder.is_some_and(|id| self.open.contains_key(&id));
                     let key = (parent, entry.slot);
                     let marked = self.selected.contains(&key);
-                    let delete = delete_pressed && marked && response.has_focus();
-                    if (delete || response.secondary_clicked()) && marked && self.selected.len() > 1
-                    {
-                        selected = Some(self.batch(scan, delete));
-                    } else if delete || response.secondary_clicked() {
+                    if response.secondary_clicked() && marked && self.selected.len() > 1 {
+                        selected = Some(Action::Batch(self.targets(scan), false));
+                    } else if response.secondary_clicked() {
                         click = Some((n, false, false));
                         selected = Some(Action::Item {
                             parent,
@@ -616,7 +677,7 @@ impl Tree {
                             name: entry.name.clone(),
                             bytes: entry.bytes,
                             files: entry.files,
-                            delete,
+                            intent: ItemAction::Menu,
                         });
                     } else if response.clicked() {
                         response.request_focus();
@@ -627,13 +688,7 @@ impl Tree {
                                 response.surrender_focus();
                             }
                         } else if let Some(id) = entry.folder {
-                            self.selected.clear();
-                            self.anchor = None;
-                            if expanded {
-                                response.surrender_focus();
-                            } else {
-                                click = Some((n, false, false));
-                            }
+                            click = Some((n, false, false));
                             if expanded {
                                 self.open.remove(&id);
                             } else {
@@ -664,13 +719,6 @@ impl Tree {
         if let Some((n, ctrl, shift)) = click {
             self.select_row(n, ctrl, shift);
             ui.ctx().request_repaint();
-        }
-        if delete_pressed
-            && selected.is_none()
-            && !self.selected.is_empty()
-            && !ui.ctx().wants_keyboard_input()
-        {
-            selected = Some(self.batch(scan, true));
         }
         if changed {
             self.rebuild(scan);
@@ -718,17 +766,20 @@ impl Tree {
                 action = Some(icon);
             }
         }
+        let compact = !narrow && bar.width() < 730.;
+        let filter_width = if compact { 126. } else { 205. };
         let filter = if narrow {
             bar.translate(vec2(0., 46.))
         } else {
-            column(bar, bar.right() - 205., 205.)
+            column(bar, bar.right() - filter_width, filter_width)
         };
         let right = if narrow {
             bar.right()
         } else {
             filter.left() - 12.
         };
-        let explore = column(bar, right - 147., 147.);
+        let explore_width = if compact { 84. } else { 147. };
+        let explore = column(bar, right - explore_width, explore_width);
         let cleanup = column(bar, explore.left() - 102., 94.);
         if button(ui, cleanup, "cleanup", "Cleanup")
             .on_hover_text("Review large files by time since last modification")
@@ -744,11 +795,19 @@ impl Tree {
             (cleanup.left() - bar.left() - 136.).max(0.),
         );
         let path = scan.root.to_string_lossy();
+        let location = if compact {
+            scan.root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&path)
+        } else {
+            &path
+        };
         text(
             ui.painter(),
             crumbs,
             Align2::LEFT_CENTER,
-            path.as_ref(),
+            location,
             15.,
             INK,
         );
@@ -756,7 +815,18 @@ impl Tree {
         if path_hover.hovered() {
             path_hover.on_hover_text(path.as_ref());
         }
-        if button(ui, explore, "explore", "Open in Explorer").clicked() {
+        if button(
+            ui,
+            explore,
+            "explore",
+            if compact {
+                "Explorer"
+            } else {
+                "Open in Explorer"
+            },
+        )
+        .clicked()
+        {
             action = Some(Action::Explore);
         }
         ui.painter().rect_filled(filter, 0, Color32::BLACK);
@@ -776,10 +846,17 @@ impl Tree {
                 18.,
                 if x.hovered() { WHITE } else { MUTED },
             );
-            if x.clicked() {
+            if x.clicked()
+                || (ui.is_enabled()
+                    && ui.memory(|m| m.has_focus(ui.id().with("filter")))
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+            {
                 self.filter.clear();
                 cleared = true;
             }
+        }
+        if ui.is_enabled() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            ui.memory_mut(|m| m.request_focus(ui.id().with("filter")));
         }
         let response = ui.put(
             edit,
@@ -788,7 +865,11 @@ impl Tree {
                 .frame(false)
                 .font(FontId::proportional(15.))
                 .text_color(INK)
-                .hint_text("Filter this folder")
+                .hint_text(if compact {
+                    "Filter"
+                } else {
+                    "Filter this folder"
+                })
                 .margin(egui::Margin::symmetric(10, 0))
                 .vertical_align(Align::Center)
                 .min_size(edit.size())

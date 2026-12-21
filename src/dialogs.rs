@@ -51,7 +51,7 @@ enum Decision {
     Accept,
 }
 
-fn modified(ms: u64) -> Option<String> {
+pub(crate) fn modified(ms: u64) -> Option<String> {
     let ticks = (ms + 11644473600000) * 10000;
     let time = FILETIME {
         dwLowDateTime: ticks as u32,

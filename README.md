@@ -14,9 +14,16 @@ A portable, native Rust disk usage analyzer for Windows. Find large folders in a
 
 Download **Blockscope.exe** and run it from a folder you can write to. No installer, administrator privileges, or WebView2 runtime is required. The native interface uses egui and OpenGL, with Geist Pixel embedded in the executable.
 
-Blockscope opens centered on its monitor without scanning anything. Click **Select location** and choose a folder or drive. Results appear as the scanner finds entries.
+Blockscope opens centered on its monitor without scanning anything. Click **Select location**, press **Ctrl+O**, or drop one folder or drive onto the window. Results appear as the scanner finds entries.
 
-Blockscope keeps scan results in memory and creates no browser profile or settings folder. After closing older versions, you can remove any leftover `Blockscope.exe.WebView2` folder beside the executable.
+Switch views at any time with the tabs or **Ctrl+1** through **Ctrl+5**. Results update as the scan progresses.
+
+- **Tree** shows folders and files.
+- **Treemap** sizes tiles by logical bytes. Hover to highlight a tile and see its details. Click a folder or grouped tile to zoom in. Press **+** to reach a group too small to click. Use **Up** or **Root** to go back.
+- **Largest files** ranks the 500 biggest files across subfolders.
+- **File types** groups files by extension. Click a type to see its largest files, then **Back** to return.
+
+**History** compares the current completed scan with previous scans of the same location. **Older** and **Newer** change the comparison. The last 16 completed scans across all locations are stored locally, with totals and up to 512 of each scan’s largest top-level items. Unknown means an entry may have been skipped or outside that limit. Stopped scans are not saved. **Clear history** removes saved summaries for all locations.
 
 | To | Do this |
 | --- | --- |
@@ -25,6 +32,8 @@ Blockscope keeps scan results in memory and creates no browser profile or settin
 | Select items | Click a file to highlight it. Ctrl-click toggles files or folders; Shift-click selects a range. Right-click the selection to copy paths or review a deletion. Press Esc to clear. |
 | Work with an item | Right-click for Open, Show in Explorer, Copy, Copy as path, Rename, Delete or Properties. |
 | Change locations | Use the folder icon to start another scan. The home icon clears the results. |
+| Navigate the tree | Up/Down move between rows, Home/End jump to the first/last loaded row, Left/Right collapse or expand folders. Hold Shift to extend a range. |
+| Use shortcuts | Ctrl+F focuses the tree filter. Ctrl+A selects loaded rows, Ctrl+C copies selected files and folders, F2 renames one item, Alt+Enter shows properties, F5 rescans. |
 | Track a deletion | Follow the item name and elapsed time while Windows moves it to the Recycle Bin. Your scan keeps running. |
 | Keep a partial result | Stop the scan. Rescan when you want fresh totals. |
 
@@ -51,6 +60,8 @@ Ordinary items inside AppData, ProgramData and Program Files are not blocked jus
 ## Updates and privacy
 
 Scanning runs locally. Blockscope checks the [latest stable GitHub release](https://github.com/ablach-dev/blockscope/releases/latest) in the background on launch. It does not send filenames, paths or scan results. An unavailable network does not prevent scanning.
+
+`%LOCALAPPDATA%\Blockscope` holds scan summaries (including paths and top-level names) in `history.json` and window size, sort order and Cleanup preferences in `preferences.json`. Folder exclusions apply only to the current scan. The full index stays in memory.
 
 Choose **Update and restart** to download a newer version. Blockscope checks the executable's size and SHA-256 digest against GitHub's release metadata before installing. If the executable cannot be replaced, choose a new writable location instead. Blockscope then restarts automatically with an empty scan. No administrator privileges are requested. Versions through 0.1.2 require one manual restart after updating.
 

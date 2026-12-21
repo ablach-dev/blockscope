@@ -1,3 +1,5 @@
+pub(super) mod stats;
+
 use serde_json::{Value, json};
 use std::{
     fs, io,
@@ -18,9 +20,8 @@ pub struct Progress {
 #[derive(Default)]
 struct Index {
     folders: Vec<Folder>,
-    // Only large files need extra metadata. Slots remain stable across removals.
+    // Stable slots allow cleanup to poll just the newly discovered large files.
     large: Vec<(usize, usize)>,
-    modified: std::collections::HashMap<(usize, usize), u64>,
     totals: Totals,
     skipped: usize,
     // Only one DFS branch is active. Ignore its outstanding reads if it was recycled.
@@ -46,7 +47,22 @@ struct Entry {
     name: Box<str>,
     size: u64,
     created: u64,
-    folder: Option<usize>,
+    kind: Kind,
+}
+// A file never needs a folder id. Reuse that space for its timestamp instead
+// of keeping a second hash index keyed by (parent, slot).
+#[derive(Clone, Copy)]
+enum Kind {
+    Directory(usize),
+    File { modified: u64 },
+}
+impl Entry {
+    fn folder(&self) -> Option<usize> {
+        match self.kind {
+            Kind::Directory(id) => Some(id),
+            Kind::File { .. } => None,
+        }
+    }
 }
 struct Folder {
     parent: Option<(usize, usize)>,
@@ -117,7 +133,7 @@ impl Progress {
             if idx.pruning.is_some() {
                 return;
             }
-            let child = if children.is_some() {
+            let kind = if children.is_some() {
                 idx.totals.dirs += 1;
                 let start = idx.totals;
                 let parent = Some((id, idx.folders[id].entries.len()));
@@ -128,26 +144,26 @@ impl Progress {
                     start,
                     finished: None,
                 });
-                Some(idx.folders.len() - 1)
+                Kind::Directory(idx.folders.len() - 1)
             } else {
                 idx.totals.files += 1;
                 idx.totals.bytes += meta.len();
-                if meta.len() >= MIB && meta.last_write_time() != 0 {
+                let modified = meta.last_write_time();
+                if meta.len() >= MIB && modified != 0 {
                     let slot = idx.folders[id].entries.len();
                     idx.large.push((id, slot));
-                    idx.modified.insert((id, slot), meta.last_write_time());
                 }
-                None
+                Kind::File { modified }
             };
             // Never reorder this vector: its indices identify entries across refreshes.
             idx.folders[id].entries.push(Some(Entry {
                 name: name.into(),
                 size: meta.len(),
                 created: meta.creation_time(),
-                folder: child,
+                kind,
             }));
             drop(idx);
-            if let (Some(items), Some(n)) = (children, child) {
+            if let (Some(items), Kind::Directory(n)) = (children, kind) {
                 self.visit(items, n);
                 let mut idx = self.index.lock().unwrap();
                 if idx.pruning == Some(n) {
@@ -168,7 +184,7 @@ impl Progress {
         let entry = idx.folders[parent].entries[slot]
             .take()
             .expect("validated recycle target");
-        let delta = if let Some(id) = entry.folder {
+        let delta = if let Some(id) = entry.folder() {
             let mut totals = idx.folders[id].totals(idx.totals);
             if idx.folders[id].finished.is_none() {
                 idx.pruning = Some(id);
@@ -210,15 +226,15 @@ impl Progress {
             rows.reserve(folder.entries.len());
             for (slot, e) in folder.entries.iter().enumerate() {
                 let Some(e) = e else { continue };
-                let totals = e.folder.map(|n| idx.folders[n].totals(idx.totals));
+                let totals = e.folder().map(|n| idx.folders[n].totals(idx.totals));
                 rows.push(json!([
                     e.name,
                     totals.map_or(e.size, |t| t.bytes),
-                    e.folder,
+                    e.folder(),
                     null,
                     slot,
                     totals.map(|t| t.files),
-                    e.folder.map(|n| idx.folders[n].revision)
+                    e.folder().map(|n| idx.folders[n].revision)
                 ]));
             }
         } else if id != 0 {
@@ -245,9 +261,11 @@ impl Progress {
         let mut parts = Vec::new();
         let mut results = Vec::new();
         'file: for &(parent, slot) in &idx.large[*cursor..] {
-            let modified = idx.modified[&(parent, slot)];
             let Some(entry) = &idx.folders[parent].entries[slot] else {
                 continue;
+            };
+            let Kind::File { modified } = entry.kind else {
+                unreachable!("only files enter the cleanup index");
             };
             if modified > ticks {
                 continue;
@@ -276,36 +294,26 @@ impl Progress {
         results
     }
 
-    // A file that changed after discovery may no longer be a cleanup candidate.
+    // Revalidate all file sizes and write times, including below the cleanup threshold.
     pub(super) fn recycle_target(
         &self,
         root: &Path,
         parent: usize,
         slot: usize,
     ) -> Result<PathBuf, String> {
-        let path = self.target(root, parent, slot)?;
-        let expected = {
-            let idx = self.index.lock().unwrap();
-            let entry = idx.folders[parent].entries[slot]
-                .as_ref()
-                .ok_or("Item no longer exists")?;
-            if entry.folder.is_some() || entry.size < MIB {
-                return Ok(path);
-            }
-            idx.modified
-                .get(&(parent, slot))
-                .map(|&modified| (entry.size, modified))
-        };
-        if let Some((bytes, modified)) = expected {
-            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-            if meta.len() != bytes || meta.last_write_time() != modified {
-                return Err("File changed since the scan. Rescan before deleting.".into());
-            }
-        }
-        Ok(path)
+        self.resolve(root, parent, slot, true)
     }
     // Resolve only indexed entries and recheck their identities before file operations.
-    pub fn target(&self, root: &Path, mut folder: usize, slot: usize) -> Result<PathBuf, String> {
+    pub fn target(&self, root: &Path, folder: usize, slot: usize) -> Result<PathBuf, String> {
+        self.resolve(root, folder, slot, false)
+    }
+    fn resolve(
+        &self,
+        root: &Path,
+        mut folder: usize,
+        slot: usize,
+        check_changes: bool,
+    ) -> Result<PathBuf, String> {
         let idx = self.index.lock().unwrap();
         let mut parts = vec![];
         let mut next = slot;
@@ -316,20 +324,26 @@ impl Progress {
                 .get(next)
                 .and_then(Option::as_ref)
                 .ok_or("Item no longer exists")?;
-            parts.push((e.name.clone(), e.created, e.folder.is_some()));
+            parts.push((e.name.clone(), e.created, e.kind, e.size));
             let Some(parent) = dir.parent else { break };
             (folder, next) = parent;
         }
         drop(idx);
         let mut path = root.to_owned();
-        for (name, created, is_dir) in parts.into_iter().rev() {
+        for (name, created, kind, size) in parts.into_iter().rev() {
             path.push(&*name);
             let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             if meta.file_attributes() & 0x400 != 0
                 || meta.creation_time() != created
-                || meta.is_dir() != is_dir
+                || meta.is_dir() != matches!(kind, Kind::Directory(_))
             {
                 return Err("Item changed since the scan. Refresh before trying again.".into());
+            }
+            if check_changes
+                && let Kind::File { modified } = kind
+                && (meta.len() != size || meta.last_write_time() != modified)
+            {
+                return Err("File changed since the scan. Rescan before deleting.".into());
             }
         }
         Ok(path)
@@ -417,7 +431,7 @@ mod tests {
             finished: None,
             entries: vec![Some(Entry {
                 name: "partial".into(),
-                folder: Some(1),
+                kind: Kind::Directory(1),
                 created: 0,
                 size: 0,
             })],

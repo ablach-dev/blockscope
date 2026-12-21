@@ -231,6 +231,30 @@ pub(crate) struct Cleanup {
     reset_scroll: bool,
 }
 impl Cleanup {
+    pub(super) fn preferences(&self) -> serde_json::Value {
+        let f = &self.filters;
+        serde_json::json!({"size":f.min_size,"gib":f.gib,"days":f.min_days,"kind":Kind::OPTIONS[f.kind as usize].1,"oldest":self.oldest})
+    }
+    pub(super) fn from_preferences(v: &serde_json::Value) -> Self {
+        let mut c = Self::default();
+        let f = &mut c.filters;
+        f.min_size = v["size"]
+            .as_u64()
+            .filter(|n| (1..=100_000_000).contains(n))
+            .unwrap_or(f.min_size);
+        f.min_days = v["days"]
+            .as_u64()
+            .filter(|&n| n <= 100_000)
+            .unwrap_or(f.min_days);
+        f.gib = v["gib"] == true;
+        f.kind = Kind::OPTIONS
+            .into_iter()
+            .find(|(_, name)| v["kind"] == *name)
+            .map(|(kind, _)| kind)
+            .unwrap_or_default();
+        c.oldest = v["oldest"] == true;
+        c
+    }
     fn clear_selection(&mut self) {
         self.selected.clear();
         self.anchor = None;
@@ -323,7 +347,11 @@ impl Cleanup {
         panel(p, top);
         let line = band(top.shrink2(vec2(17., 0.)), top.top() + 14., 34.);
         let back = column(line, line.right() - 72., 72.);
-        if button(ui, back, "back", "Back").clicked() {
+        if button(ui, back, "back", "Back").clicked()
+            || (ui.is_enabled()
+                && ui.input(|i| i.key_pressed(Key::Escape))
+                && self.selected.is_empty())
+        {
             self.active = false;
             self.job = None;
             self.clear_selection();
@@ -338,6 +366,16 @@ impl Cleanup {
             24.,
             WHITE,
         );
+        if ui.is_enabled() {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.clear_selection();
+            }
+            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::A)) {
+                self.selected.extend(self.matches.iter().copied());
+                self.selected_bytes = self.total;
+                self.anchor = self.matches.first().copied();
+            }
+        }
         let selected = !self.selected.is_empty();
         let summary = if selected {
             format!(
@@ -675,7 +713,7 @@ impl Cleanup {
                         name: name.into_owned(),
                         bytes: f.bytes,
                         files: None,
-                        delete: false,
+                        intent: super::ItemAction::Menu,
                     });
                 }
             }

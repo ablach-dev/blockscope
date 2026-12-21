@@ -12,7 +12,7 @@ const LINE: Color32 = Color32::from_gray(48);
 const MUTED: Color32 = Color32::from_gray(161);
 const INK: Color32 = Color32::from_gray(237);
 
-pub fn setup(cc: &eframe::CreationContext<'_>) {
+pub fn setup(cc: &eframe::CreationContext<'_>, dimensions: Vec2) {
     if let Ok(handle) = cc.window_handle()
         && let RawWindowHandle::Win32(win) = handle.as_raw()
     {
@@ -28,8 +28,8 @@ pub fn setup(cc: &eframe::CreationContext<'_>) {
                 let scale = GetDpiForWindow(hwnd) as f32 / 96.;
                 let width = area.right - area.left;
                 let height = area.bottom - area.top;
-                let w = width.min((1240. * scale).round() as i32);
-                let h = height.min((840. * scale).round() as i32);
+                let w = width.min((dimensions.x * scale).round() as i32);
+                let h = height.min((dimensions.y * scale).round() as i32);
                 SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
@@ -42,7 +42,10 @@ pub fn setup(cc: &eframe::CreationContext<'_>) {
             }
         }
     }
-    let ctx = &cc.egui_ctx;
+    style(&cc.egui_ctx);
+}
+
+pub(crate) fn style(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "Geist Pixel".into(),
