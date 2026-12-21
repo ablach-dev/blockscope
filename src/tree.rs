@@ -207,6 +207,7 @@ pub struct Tree {
     treemap: treemap::Treemap,
     current: Option<(usize, usize)>,
     stats: Value,
+    capacity: Option<crate::scan::Capacity>,
     updated: Option<Instant>,
     folders: HashMap<usize, Folder>,
     // An expanded folder owns its own pagination limit, including the root.
@@ -280,6 +281,7 @@ impl Tree {
         self.treemap.dirty = true;
         self.folders.clear();
         self.stats = scan.view(0);
+        self.capacity = scan.progress.capacity();
         if self.cleanup.active {
             self.cleanup.sync(scan);
         }
@@ -489,15 +491,34 @@ impl Tree {
         }
         let width = ui.ctx().screen_rect().width();
         let narrow = width <= 820.;
-        let stacked = narrow && rect.height() >= 510.;
+        let extra = if self.capacity.is_some() { 40. } else { 0. };
+        let stacked = narrow && rect.height() >= 510. + extra;
         let font = if narrow && !stacked {
             18.
         } else {
             (width * 0.023).clamp(22., 31.)
         };
         let summary_height = if stacked { 192. } else { 102. + font * 1.15 };
-        let summary = band(rect, rect.top(), summary_height);
-        let jump = self.summary(&child, summary, stacked, font);
+        let summary = band(rect, rect.top(), summary_height + extra);
+        panel(child.painter(), summary);
+        let jump = self.summary(
+            &child,
+            summary.with_max_y(summary.bottom() - extra),
+            stacked,
+            font,
+        );
+        if let Some(space) = self.capacity {
+            capacity_bar(
+                &child,
+                band(
+                    summary.shrink2(vec2(20., 0.)),
+                    summary.bottom() - extra,
+                    extra,
+                ),
+                &scan.root,
+                space,
+            );
+        }
         if jump.is_some() {
             self.filter.clear();
         }
@@ -960,7 +981,6 @@ impl Tree {
 
     fn summary(&self, ui: &Ui, rect: Rect, narrow: bool, font: f32) -> Option<usize> {
         let p = ui.painter();
-        panel(p, rect);
         let ms = self.stat("ms");
         let values = if self.folders[&0].error.is_some() {
             std::array::from_fn(|_| "—".to_owned())
@@ -1091,6 +1111,63 @@ impl Tree {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
         target
+    }
+}
+
+fn capacity_bar(ui: &Ui, rect: Rect, root: &std::path::Path, space: crate::scan::Capacity) {
+    let p = ui.painter();
+    let used = space.total - space.free;
+    let fraction = used as f64 / space.total as f64;
+    let color = if space.low() {
+        Color32::from_rgb(245, 185, 94)
+    } else {
+        INK
+    };
+    let line = band(rect, rect.top() - 5., 20.);
+    let available = format!("{} free of {}", size(space.free), size(space.total));
+    let caption = if root.as_os_str().len() <= 12 {
+        format!("{}  ·  {available}", root.display())
+    } else {
+        available
+    };
+    text(
+        p,
+        line.with_max_x(line.right() - 117.),
+        Align2::LEFT_CENTER,
+        caption,
+        14.,
+        color,
+    );
+    text(
+        p,
+        column(line, line.right() - 112., 112.),
+        Align2::RIGHT_CENTER,
+        format!("{:.1}% used", fraction * 100.),
+        14.,
+        MUTED,
+    );
+    let track = band(rect, rect.bottom() - 19., 5.);
+    p.rect_filled(track, 0, Color32::from_gray(54));
+    if used > 0 {
+        p.rect_filled(
+            column(track, track.left(), track.width() * fraction as f32),
+            0,
+            if space.low() { color } else { MUTED },
+        );
+    }
+    let hover = ui.interact(
+        rect.with_min_y(line.top()),
+        ui.id().with("capacity"),
+        Sense::hover(),
+    );
+    if hover.hovered() {
+        hover.on_hover_text(format!(
+            "{}\nUsed: {} bytes\nAvailable: {} bytes\nTotal: {} bytes",
+            root.display(),
+            number(used),
+            number(space.free),
+            number(space.total)
+        ));
     }
 }
 

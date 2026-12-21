@@ -51,6 +51,8 @@ Select **Cleanup** in the results toolbar to review files across all subfolders.
 
 Sizes are logical file lengths, not allocated disk space. Shares are relative to the selected scan root. Hard links can be counted more than once; compressed and sparse files may occupy less space than shown. Inaccessible entries and reparse points, including directory junctions, are skipped rather than followed. The footer reports the skipped count.
 
+For an entire drive or network share, **Tree** also shows the space available to you and the percentage used when Windows reports capacity. Hover for exact byte counts. The bar turns amber below 10% free. Capacity refreshes after cleanup; files in the Recycle Bin may still occupy space. Folder scans omit the indicator.
+
 ## File safety
 
 **Delete** asks for confirmation and sends the item to the Windows Recycle Bin in the background. There is no permanent-delete fallback. Deleting a folder includes everything inside it, even if the scan is still running. Once Windows confirms the move, the row disappears and its parent totals update without restarting the scan. Renaming still starts a fresh scan.

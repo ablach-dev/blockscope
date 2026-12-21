@@ -3,7 +3,7 @@ pub(super) mod stats;
 use serde_json::{Value, json};
 use std::{
     fs, io,
-    os::windows::fs::MetadataExt,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -14,7 +14,51 @@ use std::{
 #[derive(Default)]
 pub struct Progress {
     pub stop: AtomicBool,
+    capacity: Mutex<Option<Capacity>>,
     index: Mutex<Index>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Capacity {
+    pub free: u64,
+    pub total: u64,
+}
+
+fn volume_root(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && path.parent().is_none()
+        && matches!(path.components().next(),Some(Component::Prefix(prefix)) if matches!(prefix.kind(),
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+}
+
+impl Capacity {
+    fn read(root: &Path) -> Option<Self> {
+        if !volume_root(root) {
+            return None;
+        }
+        let mut name: Vec<u16> = root.as_os_str().encode_wide().collect();
+        // Windows requires a trailing backslash on a UNC share.
+        if !name.ends_with(&[u16::from(b'\\')]) {
+            name.push(u16::from(b'\\'));
+        }
+        name.push(0);
+        let (mut free, mut total) = (0, 0);
+        // Use both caller-specific values so quotas don't mix volume and user totals.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                name.as_ptr(),
+                &mut free,
+                &mut total,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0 && total > 0 && free <= total).then_some(Self { free, total })
+    }
+
+    pub fn low(self) -> bool {
+        self.free < self.total.div_ceil(10)
+    }
 }
 
 #[derive(Default)]
@@ -91,7 +135,17 @@ pub(super) struct Candidate {
 }
 
 impl Progress {
+    pub fn refresh_capacity(&self, root: &Path) {
+        let capacity = Capacity::read(root);
+        *self.capacity.lock().unwrap() = capacity;
+    }
+
+    pub fn capacity(&self) -> Option<Capacity> {
+        *self.capacity.lock().unwrap()
+    }
+
     pub fn walk(&self, path: &Path) -> io::Result<()> {
+        self.refresh_capacity(path);
         self.index.lock().unwrap().folders.push(Folder {
             parent: None,
             revision: 0,
@@ -352,6 +406,67 @@ impl Progress {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capacity_is_only_for_whole_drives_and_shares() {
+        for root in [
+            "C:\\",
+            "E:\\",
+            "Z:\\",
+            "\\\\host\\share",
+            "\\\\host\\share\\",
+            "\\\\?\\C:\\",
+            "\\\\?\\UNC\\host\\share\\",
+        ] {
+            assert!(super::volume_root(std::path::Path::new(root)), "{root}");
+        }
+        for folder in [
+            "C:",
+            "E:\\Photos",
+            "C:\\Users\\Andre\\Downloads",
+            "\\\\host\\share\\Documents",
+            "relative",
+            "\\",
+        ] {
+            assert!(
+                !super::volume_root(std::path::Path::new(folder)),
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_capacity_refresh_and_low_space_boundary() {
+        let p = super::Progress::default();
+        let cwd = std::env::current_dir().unwrap();
+        let root = cwd.ancestors().last().unwrap();
+        p.refresh_capacity(root);
+        let c = p.capacity().unwrap();
+        assert!(c.total > 0 && c.free <= c.total);
+        p.refresh_capacity(&cwd.join("folder"));
+        assert!(p.capacity().is_none());
+        assert!(
+            super::Capacity {
+                free: 0,
+                total: 100
+            }
+            .low()
+        );
+        assert!(
+            super::Capacity {
+                free: 10,
+                total: 101
+            }
+            .low()
+        );
+        assert!(
+            !super::Capacity {
+                free: 10,
+                total: 100
+            }
+            .low()
+        );
+    }
+
     use super::*;
 
     #[test]

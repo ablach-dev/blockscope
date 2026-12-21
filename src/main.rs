@@ -411,6 +411,9 @@ impl App {
                     last = Instant::now();
                 }
             }
+            if moved > 0 {
+                progress.refresh_capacity(&root);
+            }
             Event::Recycled(moved, total, failure)
         });
     }
