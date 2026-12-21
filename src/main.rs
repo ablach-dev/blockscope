@@ -479,7 +479,8 @@ impl eframe::App for App {
         while let Ok(event) = self.rx.try_recv() {
             self.event(event, ctx, window);
         }
-        if self.dialog.is_none() && self.recycling.is_none() {
+        let managing = self.tree.managing_history();
+        if !managing && self.dialog.is_none() && self.recycling.is_none() {
             self.dialog = self.release.take().map(Dialog::Update);
         }
         let mut close = ctx.input(|i| i.viewport().close_requested());
@@ -492,7 +493,7 @@ impl eframe::App for App {
             self.dimensions = size;
         }
         let mut action = None;
-        let interactive = self.dialog.is_none() && self.recycling.is_none();
+        let interactive = !managing && self.dialog.is_none() && self.recycling.is_none();
         if interactive {
             match ctx.input(|i| dropped_folder(&i.raw.dropped_files)) {
                 Ok(Some(path)) => self.reset(Some(path)),
@@ -523,7 +524,7 @@ impl eframe::App for App {
                     bounds.min + vec2(margin, 70.),
                     bounds.max - vec2(margin, if home { 112. } else { 45. }),
                 );
-                if self.dialog.is_some() {
+                if self.dialog.is_some() || managing {
                     ui.disable();
                 }
                 let footer = if let Some(scan) = &mut self.scan {
@@ -534,6 +535,8 @@ impl eframe::App for App {
                         }
                     });
                     self.tree.footer()
+                } else if self.tree.home_history(ui, rect) {
+                    String::new()
                 } else {
                     if home::show(ui, rect)
                         || ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
@@ -559,7 +562,16 @@ impl eframe::App for App {
                         Color32::WHITE,
                     );
                 }
-                if chrome::footer(ui, rect, &footer) && self.dialog.is_none() {
+                if chrome::footer(
+                    ui,
+                    rect.with_max_y(if home && self.tree.browsing_history() {
+                        bounds.bottom() - 45.
+                    } else {
+                        rect.bottom()
+                    }),
+                    &footer,
+                ) && self.dialog.is_none()
+                {
                     self.dialog = Some(Dialog::License(0));
                 }
             });
@@ -571,6 +583,7 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
+        self.tree.history_dialog(ctx);
         if matches!(self.dialog, Some(Dialog::Menu(..) | Dialog::BatchMenu(..)))
             && ctx.input(|i| i.pointer.secondary_pressed())
         {

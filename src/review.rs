@@ -235,12 +235,12 @@ impl Review {
         } else {
             MUTED
         };
-        let title = p.with_clip_rect(body.with_max_x(right - 213.));
-        title.text(
-            pos2(body.left(), top),
+        crate::tree::text(
+            p,
+            body.with_max_x(right - 186.).with_max_y(row.top() + 30.),
             Align2::LEFT_CENTER,
             name,
-            FontId::proportional(16.),
+            16.,
             ink,
         );
         p.text(
@@ -262,11 +262,12 @@ impl Review {
             State::Ready(_) => path.as_ref(),
             State::Blocked(reason) => reason.as_str(),
         };
-        p.with_clip_rect(body.with_max_x(right)).text(
-            pos2(body.left(), top + 22.),
+        crate::tree::text(
+            p,
+            body.with_max_x(right).with_min_y(row.top() + 23.),
             Align2::LEFT_CENTER,
             detail,
-            FontId::proportional(13.),
+            13.,
             MUTED,
         );
         if response.on_hover_text(path.as_ref()).clicked() && i != self.active {
@@ -304,11 +305,12 @@ impl Review {
             } else {
                 "Preview"
             });
-            ui.weak(format!(
-                "{}  ·  Modified {} d ago",
-                size(file.bytes),
-                file.days
-            ));
+            let age = match file.days {
+                0 => "under 24h ago".to_owned(),
+                1 => "1 day ago".to_owned(),
+                days => format!("{days} days ago"),
+            };
+            ui.weak(format!("{}  ·  Modified {age}", size(file.bytes)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Show in Explorer").clicked() {
                     self.reveal_error = items::action("reveal", &file.path, "").err();
@@ -388,7 +390,7 @@ impl Review {
                     ui.spacing_mut().item_spacing.y = 0.;
                     let mut list = ScrollArea::vertical()
                         .id_salt("review_list")
-                        .max_height(room - preview_height)
+                        .max_height(((room - preview_height) / ROW).floor().max(1.) * ROW)
                         .auto_shrink([false, true]);
                     if self.fresh {
                         list = list.vertical_scroll_offset(0.);

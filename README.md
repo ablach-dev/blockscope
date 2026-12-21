@@ -23,7 +23,9 @@ Switch views at any time with the tabs or **Ctrl+1** through **Ctrl+5**. Results
 - **Largest files** ranks the 500 biggest files across subfolders.
 - **File types** groups files by extension. Click a type to see its largest files, then **Back** to return.
 
-**History** compares your scan with previous scans of the same location. Use the arrows to step through saved scans or click the date to choose one. During scanning, partial folder sizes are marked **Pending** rather than reported as losses. The last 16 completed scans across all locations are stored locally, with totals and up to 512 of each scan’s largest top-level items. Unknown means an entry may have been skipped or outside that limit. Stopped scans are not saved. Choose **Clear history** from the three-dot menu to remove saved summaries for all locations.
+**History** opens from the home screen or **Ctrl+5**, even after you stop a scan. Choose a location and set **Before** and **After** with the date selectors or arrows. The other date adjusts if needed to keep the comparison chronological. Hover over the trend line to see saved sizes, oldest to newest, or click a point to set the nearer comparison date. A running or stopped scan can be compared with a completed one, but isn't saved. **Pending** means an apparent decrease may be due to incomplete scanning. Unseen items aren't reported as deleted during a partial scan.
+
+Blockscope keeps up to 30 completed scans per location, with a shared limit of 12 MiB or 1,024 snapshots, whichever comes first. The oldest snapshots expire first. Each includes totals and up to 512 top-level items. **Unknown** means an item may have been skipped or outside that limit. Choose **Manage history** in the three-dot menu to select individual snapshots or all saved scans for that location. **Clear all locations** is separate. Both require confirmation and leave your files untouched.
 
 | To | Do this |
 | --- | --- |
@@ -42,7 +44,7 @@ Switch views at any time with the tabs or **Ctrl+1** through **Ctrl+5**. Results
 Select **Cleanup** in the results toolbar to review files across all subfolders. By default, the list shows files at least 100 MiB in size that have not been modified for 180 days. Last modified does not mean last used.
 
 - **Filters** sets the minimum size in MiB or GiB, age in days, file type and excluded folders. The toolbar summarizes the active filters.
-- Click to select, Ctrl-click to toggle individual files, or Shift-click to select a range. **Review files** shows the selection before you confirm a move to the Recycle Bin. Double-click to review one file.
+- Click to select, Ctrl-click to toggle individual files, or Shift-click to select a range. The selection bar shows the count and total size. Choose **Clear selection** to deselect everything or **Review files** to check the selection before confirming a move to the Recycle Bin. Double-click to review one file.
 - After scanning, **Duplicates** compares the contents of matching files on demand. Equal group numbers identify identical copies. Nothing is preselected. Keep a copy you trust; the displayed total includes every match, not guaranteed savings.
 
 ## Reading the numbers

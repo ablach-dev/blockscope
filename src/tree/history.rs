@@ -2,13 +2,16 @@ use super::*;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, BufWriter, Read, Write},
+    io::{self, Read, Write},
     path::Path,
     sync::{LazyLock, mpsc},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const RUNS: usize = 16;
+mod manager;
+
+const RUNS: usize = 30;
+const MAX_RECORDS: usize = 1024;
 const ITEMS: usize = 512;
 const MAX_FILE: u64 = 12 << 20;
 const FILE: &str = "history.json";
@@ -46,7 +49,7 @@ fn load(path: &Path) -> io::Result<Vec<Record>> {
         ));
     }
     let records: Vec<Record> = serde_json::from_slice(&data)?;
-    if records.len() > RUNS || records.iter().any(|r| r.5.len() > ITEMS) {
+    if records.len() > MAX_RECORDS || records.iter().any(|r| r.5.len() > ITEMS) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Invalid history",
@@ -55,7 +58,26 @@ fn load(path: &Path) -> io::Result<Vec<Record>> {
     Ok(records)
 }
 
-fn update(dir: &Path, record: Option<Record>) -> io::Result<Vec<Run>> {
+type Archive = BTreeMap<String, Vec<Run>>;
+
+fn archive(records: Vec<Record>) -> Archive {
+    let mut locations = Archive::new();
+    for (root, time, bytes, skipped, count, children) in records {
+        locations.entry(root).or_default().push(Run {
+            time,
+            bytes,
+            skipped,
+            count,
+            children,
+        });
+    }
+    locations
+}
+
+fn update(dir: &Path, request: Request) -> io::Result<Archive> {
+    if matches!(request, Request::Load) {
+        return load(&dir.join(FILE)).map(archive);
+    }
     fs::create_dir_all(dir)?;
     // Lock a stable file, not the JSON file being replaced, across app instances.
     let lock = fs::File::options()
@@ -66,50 +88,81 @@ fn update(dir: &Path, record: Option<Record>) -> io::Result<Vec<Run>> {
         .open(dir.join("history.lock"))?;
     lock.lock()?;
     let path = dir.join(FILE);
-    let Some(record) = record else {
+    if matches!(request, Request::Clear) {
         return match fs::remove_file(path) {
-            Ok(()) => Ok(Vec::new()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Ok(()) => Ok(Archive::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Archive::new()),
             Err(e) => Err(e),
         };
-    };
-    let mut records = load(&path)?;
-    records.truncate(RUNS - 1);
-    records.insert(0, record);
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    {
-        let mut writer = BufWriter::new(&mut tmp);
-        serde_json::to_writer(&mut writer, &records)?;
-        writer.flush()?;
     }
+    let mut records = load(&path)?;
+    match request {
+        Request::Save(record) => {
+            let mut seen = 0;
+            records.retain(|r| {
+                if r.0 != record.0 {
+                    return true;
+                }
+                seen += 1;
+                seen < RUNS
+            });
+            records.insert(0, record);
+        }
+        Request::Delete(selected) => {
+            // Match each saved record once, even if another instance inserted a scan.
+            for record in selected {
+                if let Some(index) = records.iter().position(|r| r == &record) {
+                    records.remove(index);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let kept = write_records(&mut tmp, &records, MAX_FILE as usize)?;
+    records.truncate(kept);
     tmp.persist(path).map_err(|e| e.error)?;
-    let root = records[0].0.clone();
-    Ok(for_root(records, &root))
+    Ok(archive(records))
 }
 
-fn for_root(records: Vec<Record>, root: &str) -> Vec<Run> {
-    records
-        .into_iter()
-        .filter(|r| r.0 == root)
-        .map(|(_, time, bytes, skipped, count, children)| Run {
-            time,
-            bytes,
-            skipped,
-            count,
-            children,
-        })
-        .collect()
+// Newest first. Reserve space for the closing bracket before accepting each record.
+fn write_records(out: &mut impl Write, records: &[Record], limit: usize) -> io::Result<usize> {
+    out.write_all(b"[")?;
+    let mut buf = Vec::new();
+    let mut used = 2;
+    let mut kept = 0;
+    for record in records.iter().take(MAX_RECORDS) {
+        buf.clear();
+        if kept > 0 {
+            buf.push(b',');
+        }
+        serde_json::to_writer(&mut buf, record)?;
+        if used + buf.len() > limit {
+            if kept == 0 {
+                return Err(io::Error::other(
+                    "Snapshot exceeds the history storage limit",
+                ));
+            }
+            break;
+        }
+        out.write_all(&buf)?;
+        used += buf.len();
+        kept += 1;
+    }
+    out.write_all(b"]")?;
+    Ok(kept)
 }
 
 enum Request {
-    Preview(String),
+    Load,
     Save(Record),
+    Delete(Vec<Record>),
     Clear,
 }
 
 struct Job {
     request: Request,
-    reply: mpsc::Sender<io::Result<Vec<Run>>>,
+    reply: mpsc::Sender<io::Result<Archive>>,
     ctx: egui::Context,
 }
 
@@ -121,13 +174,7 @@ fn submit(job: Job) {
             for job in rx {
                 let result = crate::data_dir()
                     .ok_or_else(|| io::Error::other("Local data directory unavailable"))
-                    .and_then(|dir| match job.request {
-                        Request::Preview(root) => {
-                            load(&dir.join(FILE)).map(|records| for_root(records, &root))
-                        }
-                        Request::Save(record) => update(&dir, Some(record)),
-                        Request::Clear => update(&dir, None),
-                    });
+                    .and_then(|dir| update(&dir, job.request));
                 if job.reply.send(result).is_ok() {
                     job.ctx.request_repaint();
                 }
@@ -197,12 +244,19 @@ fn delta(before: u64, after: u64) -> String {
 #[derive(Default)]
 pub(super) struct History {
     preview_at: Option<Instant>,
-    pending: Option<mpsc::Receiver<io::Result<Vec<Run>>>>,
+    pending: Option<mpsc::Receiver<io::Result<Archive>>>,
+    locations: Archive,
+    root: String,
+    preview_root: Option<String>,
+    stopped: bool,
+    latest: usize,
     error: Option<String>,
     runs: Vec<Run>,
     baseline: usize,
     changes: Vec<Change>,
-    confirm: bool,
+    manager: Option<manager::Manager>,
+    restore_pair: Option<(usize, usize)>,
+    reset_scroll: bool,
 }
 
 fn history_popup<T>(
@@ -223,9 +277,9 @@ fn history_popup<T>(
     )
 }
 
-fn step_button(ui: &Ui, rect: Rect, direction: f32, enabled: bool) -> bool {
+fn step_button(ui: &Ui, rect: Rect, id: &str, direction: f32, enabled: bool) -> bool {
     let clicked = if enabled {
-        button(ui, rect, ("history_step", direction < 0.), "").clicked()
+        button(ui, rect, (id, direction < 0.), "").clicked()
     } else {
         border(ui.painter(), rect, LINE);
         false
@@ -265,36 +319,54 @@ impl History {
         skipped: u64,
         updated: Instant,
     ) {
-        if self.preview_at == Some(updated) {
+        if self.preview_at == Some(updated) && self.stopped == scan.stopped {
             return;
         }
         if self.preview_at.is_none() {
-            self.start(
-                ctx,
-                Request::Preview(scan.root.to_string_lossy().into_owned()),
-            );
-        } else {
-            self.runs.remove(0);
+            self.load(ctx, scan.root.to_string_lossy().into_owned());
+            self.preview_root = Some(self.root.clone());
         }
-        self.preview_at = Some(updated);
-        self.runs.insert(
-            0,
-            Run {
-                time: "Scanning".into(),
-                bytes,
-                skipped,
-                count: root.entries.len(),
-                children: Self::children(root),
-            },
-        );
-        if self.baseline > 0 {
+        let key = self.preview_root.as_ref().unwrap();
+        let active = key == &self.root;
+        let runs = if active {
+            &mut self.runs
+        } else {
+            self.locations.get_mut(key).unwrap()
+        };
+        self.stopped = scan.stopped;
+        let run = Run {
+            time: if scan.stopped {
+                "Partial scan"
+            } else {
+                "Scanning"
+            }
+            .into(),
+            bytes,
+            skipped,
+            count: root.entries.len(),
+            children: Self::children(root),
+        };
+        if self.preview_at.replace(updated).is_some() {
+            runs[0] = run;
+        } else {
+            runs.insert(0, run);
+        }
+        if active && self.latest == 0 && self.baseline > 0 {
             self.recompare();
         }
     }
 
+    fn saved_start(&self) -> usize {
+        usize::from(self.preview_root.as_ref() == Some(&self.root))
+    }
+
+    fn partial(&self) -> bool {
+        self.latest == 0 && self.preview_root.as_ref() == Some(&self.root)
+    }
+
     fn recompare(&mut self) {
-        self.changes = compare(&self.runs[0], &self.runs[self.baseline]);
-        if self.preview_at.is_some() {
+        self.changes = compare(&self.runs[self.latest], &self.runs[self.baseline]);
+        if self.partial() {
             // Missing names and smaller folder totals can just mean the walk isn't done.
             self.changes.retain(|c| c.after.is_some());
             for c in &mut self.changes {
@@ -326,15 +398,44 @@ impl History {
             root.entries.len(),
             children,
         );
+        *self = Self {
+            root: record.0.clone(),
+            ..Default::default()
+        };
         self.start(ctx, Request::Save(record));
+    }
+
+    pub(super) fn load(&mut self, ctx: &egui::Context, root: String) {
+        *self = Self {
+            root,
+            ..Default::default()
+        };
+        self.start(ctx, Request::Load);
+    }
+
+    fn select_root(&mut self, root: String) {
+        if !self.runs.is_empty() {
+            self.locations.insert(
+                std::mem::take(&mut self.root),
+                std::mem::take(&mut self.runs),
+            );
+        }
+        self.runs = self.locations.remove(&root).unwrap_or_default();
+        self.root = root;
+        self.latest = 0;
+        self.baseline = usize::from(self.runs.len() > 1);
+        self.changes.clear();
+        self.reset_scroll = true;
+        if self.baseline > 0 {
+            self.recompare();
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context, request: Request) {
         let (reply, rx) = mpsc::channel();
-        *self = Self {
-            pending: Some(rx),
-            ..Self::default()
-        };
+        self.pending = Some(rx);
+        self.error = None;
+        self.manager = None;
         submit(Job {
             request,
             reply,
@@ -350,60 +451,226 @@ impl History {
                 self.error = Some("History worker stopped".into())
             }
             Ok(Err(e)) => self.error = Some(format!("Could not update history: {e}")),
-            Ok(Ok(runs)) => {
-                self.runs.extend(runs);
-                if self.runs.len() > 1 {
-                    self.baseline = 1;
-                    self.recompare();
+            Ok(Ok(mut locations)) => {
+                if let Some(key) = &self.preview_root {
+                    let runs = if key == &self.root {
+                        &mut self.runs
+                    } else {
+                        self.locations.get_mut(key).unwrap()
+                    };
+                    locations
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(0, runs.remove(0));
+                }
+                self.runs.clear();
+                self.locations = locations;
+                let root = if self.locations.contains_key(&self.root) {
+                    self.root.clone()
+                } else {
+                    self.locations.keys().next().cloned().unwrap_or_default()
+                };
+                let same_root = self.root == root;
+                self.select_root(root);
+                if let Some((before, after)) = self.restore_pair.take()
+                    && same_root
+                    && self.runs.len() > 1
+                {
+                    self.set_pair(
+                        before.min(self.runs.len() - 1),
+                        after.min(self.runs.len() - 2),
+                    );
                 }
             }
         }
         self.pending = None;
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, rect: Rect, scan: &Scan) -> Option<Action> {
+    pub(super) fn footer(&self) -> String {
+        let count = self.runs.len() - self.saved_start();
+        match count {
+            0 => "No saved snapshots here".into(),
+            1 => "1 saved snapshot here".into(),
+            _ => format!("{count} saved snapshots here"),
+        }
+    }
+
+    fn set_pair(&mut self, before: usize, after: usize) {
+        if (before, after) != (self.baseline, self.latest) {
+            self.baseline = before.max(after + 1);
+            self.latest = after;
+            self.reset_scroll = true;
+            self.recompare();
+        }
+    }
+
+    fn trend(&mut self, ui: &Ui, r: Rect) {
+        let first = self.saved_start();
+        let saved = &self.runs[first..];
+        if saved.len() < 2 {
+            return;
+        }
+        let low = saved.iter().map(|s| s.bytes).min().unwrap();
+        let high = saved.iter().map(|s| s.bytes).max().unwrap();
+        let step = r.width() / (saved.len() - 1) as f32;
+        let mut previous = None;
+        for (i, run) in saved.iter().enumerate() {
+            let y = if high == low {
+                r.center().y
+            } else {
+                r.bottom() - r.height() * ((run.bytes - low) as f32 / (high - low) as f32)
+            };
+            let point = pos2(r.right() - i as f32 * step, y);
+            if let Some(last) = previous {
+                ui.painter()
+                    .line_segment([last, point], Stroke::new(1.4_f32, MUTED));
+            }
+            let chosen = [self.latest, self.baseline].contains(&(i + first));
+            ui.painter().circle_filled(
+                point,
+                if chosen { 2.8 } else { 1.4 },
+                if chosen { WHITE } else { MUTED },
+            );
+            previous = Some(point);
+        }
+        let hover = ui
+            .interact(r.expand(4.), ui.id().with("trend"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if let Some(pos) = hover.hover_pos() {
+            let i = (((r.right() - pos.x) / step).round() as usize).min(saved.len() - 1);
+            let index = i + first;
+            let before =
+                index > self.latest && index.abs_diff(self.baseline) <= index.abs_diff(self.latest);
+            let clicked = hover.clicked();
+            hover.on_hover_text(format!(
+                "{} · {}\nSet as {}",
+                saved[i].time,
+                size(saved[i].bytes),
+                if before { "Before" } else { "After" }
+            ));
+            if clicked {
+                if before {
+                    self.set_pair(index, self.latest);
+                } else {
+                    self.set_pair(self.baseline, index);
+                }
+            }
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, rect: Rect) -> Option<Action> {
         self.poll();
         let top = band(rect, rect.top() + 4., 32.);
-        let clear = column(top, top.right() - 116., 116.);
-        let line = band(rect, top.bottom() + 8., 32.);
-        let more = column(line, line.right() - 34., 34.);
+        let line = band(
+            rect,
+            top.bottom() + if self.runs.len() > 1 { 29. } else { 8. },
+            32.,
+        );
+        let more = column(top, top.right() - 34., 34.);
         let p = ui.painter();
-        if self.confirm {
-            let cancel = column(top, clear.left() - 90., 82.);
-            text(
-                p,
-                top.with_max_x(cancel.left() - 8.),
-                Align2::LEFT_CENTER,
-                "Clear saved scans for all locations?",
-                16.,
-                WHITE,
-            );
-            if button(ui, cancel, "keep_history", "Cancel").clicked() {
-                self.confirm = false;
+        {
+            if !self.runs.is_empty() {
+                let trend = column(top, more.left() - 155., 140.).shrink2(vec2(4., 5.));
+                let has_trend = self.runs.len()
+                    >= 2 + usize::from(self.preview_root.as_ref() == Some(&self.root));
+                if has_trend {
+                    self.trend(ui, trend);
+                }
+                let root = top.with_max_x(if has_trend {
+                    trend.left() - 18.
+                } else {
+                    more.left() - 12.
+                });
+                let label = root.shrink2(vec2(10., 0.)).with_max_x(root.right() - 28.);
+                if self.locations.is_empty() {
+                    if text(p, root, Align2::LEFT_CENTER, &self.root, 16., WHITE) {
+                        ui.interact(root, ui.id().with("root"), Sense::hover())
+                            .on_hover_text(&self.root);
+                    }
+                } else {
+                    let location = button(ui, root, "history_root", "");
+                    let location = if text(p, label, Align2::LEFT_CENTER, &self.root, 16., WHITE) {
+                        location.on_hover_text(&self.root)
+                    } else {
+                        location
+                    };
+                    path(
+                        p,
+                        root.right_center() - vec2(15., 0.),
+                        MUTED,
+                        &[(-4., -2.), (0., 2.), (4., -2.)],
+                    );
+                    if let Some(Some(key)) = history_popup(ui, &location, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(160.)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.;
+                                for key in std::iter::once(&self.root).chain(self.locations.keys())
+                                {
+                                    let current = key == &self.root;
+                                    let (row, hit) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 34.),
+                                        Sense::click(),
+                                    );
+                                    let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
+                                    let p = ui.painter();
+                                    if current || hit.hovered() || hit.has_focus() {
+                                        p.rect_filled(row, 0, TRACK);
+                                    }
+                                    if current {
+                                        path(
+                                            p,
+                                            row.left_center() + vec2(14., 0.),
+                                            WHITE,
+                                            &[(-5., 0.), (-1., 4.), (6., -4.)],
+                                        );
+                                    }
+                                    if hit.clicked() && !current {
+                                        return Some(key.clone());
+                                    }
+                                    if text(
+                                        p,
+                                        row.with_min_x(row.left() + 30.)
+                                            .with_max_x(row.right() - 8.),
+                                        Align2::LEFT_CENTER,
+                                        key,
+                                        15.,
+                                        INK,
+                                    ) {
+                                        hit.on_hover_text(key);
+                                    }
+                                }
+                                None
+                            })
+                            .inner
+                    }) {
+                        self.select_root(key);
+                    }
+                }
             }
-            if button(ui, clear, "confirm_history", "Clear all").clicked() {
-                self.start(ui.ctx(), Request::Clear);
-                return None;
-            }
-        } else {
-            let root = scan.root.to_string_lossy();
-            if text(p, top, Align2::LEFT_CENTER, root.as_ref(), 17., WHITE) {
-                ui.interact(top, ui.id().with("history_root"), Sense::hover())
-                    .on_hover_text(root.as_ref());
-            }
-            if self.preview_at.is_none() && (self.error.is_some() || !self.runs.is_empty()) {
+            if self.pending.is_none()
+                && (self.saved_start() < self.runs.len()
+                    || !self.locations.is_empty()
+                    || self.error.is_some())
+            {
                 let menu = button(ui, more, "history_options", "");
                 for x in [-6., 0., 6.] {
                     p.circle_filled(more.center() + vec2(x, 0.), 1.6, INK);
                 }
-                if history_popup(ui, &menu, |ui| {
-                    ui.set_width(148.);
-                    ui.button("Clear history…")
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                }) == Some(true)
-                {
-                    self.confirm = true;
+                if let Some(Some(choice)) = history_popup(ui, &menu, |ui| {
+                    ui.set_width(190.);
+                    if self.saved_start() < self.runs.len()
+                        && ui.button("Manage history…").clicked()
+                    {
+                        return Some(manager::Manager::default());
+                    }
+                    if ui.button("Clear all locations…").clicked() {
+                        return Some(manager::Manager::clear_all());
+                    }
+                    None
+                }) {
+                    self.manager = Some(choice);
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -412,7 +679,7 @@ impl History {
             let message = self.error.as_deref().unwrap_or(if self.pending.is_some() {
                 "Updating local history…"
             } else {
-                "History cleared. Scan again to save a new baseline."
+                "No saved snapshots. Complete a scan to start history."
             });
             if text(p, body, Align2::CENTER_CENTER, message, 15., MUTED) {
                 ui.interact(body, ui.id().with("history_error"), Sense::hover())
@@ -420,104 +687,127 @@ impl History {
             }
             return None;
         };
+        if let Some(err) = &self.error {
+            text(
+                p,
+                line.with_max_x(more.left() - 8.),
+                Align2::LEFT_CENTER,
+                err,
+                14.,
+                WHITE,
+            );
+            return None;
+        }
         if self.runs.len() == 1 {
             text(
                 p,
                 line.with_max_x(more.left() - 8.),
                 Align2::LEFT_CENTER,
-                if self.preview_at.is_some() {
-                    format!("Scanning  ·  {} so far", size(now.bytes))
-                } else {
-                    format!("Saved  ·  {}  ·  {}", now.time, size(now.bytes))
-                },
+                format!("{}  ·  {}", now.time, size(now.bytes)),
                 16.,
                 INK,
             );
+            let message = if self.pending.is_some() {
+                "Loading snapshots…"
+            } else if self.partial() {
+                "No previous snapshot. Only completed scans are saved."
+            } else {
+                "Scan this location again to compare top-level sizes."
+            };
             text(
                 p,
                 body.with_min_y(line.bottom()),
                 Align2::CENTER_CENTER,
-                if self.preview_at.is_some() {
-                    self.error.as_deref().unwrap_or(if self.pending.is_some() {
-                        "Loading previous scans…"
-                    } else {
-                        "No previous scan. This scan will be saved when it finishes."
-                    })
-                } else {
-                    "Scan this location again to compare top-level sizes."
-                },
-                16.,
+                message,
+                15.,
                 MUTED,
             );
             return None;
         }
-        let mut baseline = self.baseline;
-        let older = column(line, line.left(), 34.);
-        let date = column(line, older.right(), 210.);
-        let newer = column(line, date.right(), 34.);
         let last = self.runs.len() - 1;
-        if step_button(ui, older, -1., baseline < last) {
-            baseline += 1;
-        }
-        if step_button(ui, newer, 1., baseline > 1) {
-            baseline -= 1;
-        }
-        let select = button(ui, date, "history_date", "");
-        path(
-            p,
-            date.right_center() - vec2(15., 0.),
-            MUTED,
-            &[(-4., -2.), (0., 2.), (4., -2.)],
-        );
-        if let Some(Some(index)) = history_popup(ui, &select, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(164.)
-                .show(ui, |ui| {
-                    let mut chosen = None;
-                    for (i, run) in self.runs.iter().enumerate().skip(1) {
-                        if ui
-                            .selectable_label(i == baseline, &run.time)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            chosen = Some(i);
+        let width = ((line.width() - 30.) / 2.).min(282.);
+        let before = column(line, line.left(), width);
+        let after = column(line, before.right() + 30., width);
+        let picker = |rect: Rect, id: &str, index: usize, min: usize, max: usize| {
+            label(
+                p,
+                band(rect, rect.top() - 23., 22.),
+                Align2::LEFT_CENTER,
+                id,
+                MUTED,
+            );
+            let older = column(rect, rect.left(), 31.);
+            let newer = column(rect, rect.right() - 31., 31.);
+            let date = rect.with_min_x(older.right()).with_max_x(newer.left());
+            let mut selected = index;
+            if step_button(ui, older, id, -1., index < max) {
+                selected += 1;
+            }
+            if step_button(ui, newer, id, 1., index > min) {
+                selected -= 1;
+            }
+            let select = button(ui, date, id, "");
+            path(
+                p,
+                date.right_center() - vec2(14., 0.),
+                MUTED,
+                &[(-4., -2.), (0., 2.), (4., -2.)],
+            );
+            let picked = history_popup(ui, &select, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(164.)
+                    .show(ui, |ui| {
+                        for i in min..=max {
+                            if ui
+                                .selectable_label(i == index, &self.runs[i].time)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                return Some(i);
+                            }
                         }
-                    }
-                    chosen
-                })
-                .inner
-        }) {
-            baseline = index;
+                        None
+                    })
+                    .inner
+            })
+            .flatten()
+            .unwrap_or(selected);
+            (date, picked)
+        };
+        let (left, mut baseline) = picker(before, "Before", self.baseline, 1, last);
+        let (right, mut latest) = picker(after, "After", self.latest, 0, last - 1);
+        if baseline != self.baseline {
+            latest = latest.min(baseline - 1);
+        } else {
+            baseline = baseline.max(latest + 1);
         }
-        let reset = baseline != self.baseline;
-        if reset {
-            self.baseline = baseline;
-            self.recompare();
+        self.set_pair(baseline, latest);
+        let reset = std::mem::take(&mut self.reset_scroll);
+        let now = &self.runs[self.latest];
+        let then = &self.runs[self.baseline];
+        for (cell, run) in [(left, then), (right, now)] {
+            text(
+                p,
+                cell.with_min_x(cell.left() + 8.)
+                    .with_max_x(cell.right() - 24.),
+                Align2::LEFT_CENTER,
+                &run.time,
+                15.,
+                INK,
+            );
         }
-        let now = &self.runs[0];
-        let then = &self.runs[baseline];
         text(
             p,
-            date.with_min_x(date.left() + 10.)
-                .with_max_x(date.right() - 26.),
-            Align2::LEFT_CENTER,
-            &then.time,
-            15.,
-            INK,
-        );
-        text(
-            p,
-            line.with_min_x(newer.right() + 12.)
-                .with_max_x(more.left() - 8.),
-            Align2::LEFT_CENTER,
-            format!("{baseline} of {last}"),
-            14.,
+            column(line, before.right(), 30.),
+            Align2::CENTER_CENTER,
+            "→",
+            16.,
             MUTED,
         );
         let summary = band(body, line.bottom() + 3., 30.);
-        let totals = if self.preview_at.is_some() {
+        let totals = if self.partial() {
             format!(
-                "{} previously  ·  {} so far",
+                "{} previously  ·  {} found",
                 size(then.bytes),
                 size(now.bytes)
             )
@@ -530,12 +820,12 @@ impl History {
             )
         };
         let partial = now.incomplete() || then.incomplete();
-        let note = if self.preview_at.is_some() {
-            "Scan in progress"
+        let note = if self.partial() {
+            now.time.as_str()
         } else if partial {
             "Limited coverage"
         } else {
-            "At scan completion"
+            "Saved snapshots"
         };
         text(
             p,
@@ -556,7 +846,7 @@ impl History {
         let response = ui.interact(summary, ui.id().with("coverage"), Sense::hover());
         if response.hovered() {
             response.on_hover_text(format!(
-                "Before: {} · {} of {} items · {} skipped\nLatest: {} · {} of {} items · {} skipped\nOnly the largest {ITEMS} top-level items per scan are saved.\nUnknown means the missing side may have been omitted.",
+                "Before: {} · {} of {} items · {} skipped\nAfter: {} · {} of {} items · {} skipped\nOnly the largest {ITEMS} top-level items per scan are saved.\nUnknown means the missing side may have been omitted.",
                 then.time, then.children.len(), then.count, then.skipped,
                 now.time, now.children.len(), now.count, now.skipped));
         }
@@ -575,7 +865,7 @@ impl History {
             ]
         };
         let headers = cells(head);
-        for (i, title) in ["Item", "Status", "Before", "Latest", "Change"]
+        for (i, title) in ["Item", "Status", "Before", "After", "Change"]
             .iter()
             .enumerate()
         {
@@ -597,7 +887,11 @@ impl History {
                 p,
                 list,
                 Align2::CENTER_CENTER,
-                "No changes in recorded top-level sizes.",
+                if self.partial() {
+                    "No changes found in the scanned items so far."
+                } else {
+                    "No changes in recorded top-level sizes."
+                },
                 15.,
                 MUTED,
             );
@@ -607,7 +901,7 @@ impl History {
         rows.set_clip_rect(list.intersect(ui.clip_rect()));
         rows.spacing_mut().item_spacing.y = 0.;
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("history", scan.session))
+            .id_salt(("history", &self.root))
             .auto_shrink([false, true]);
         if reset {
             scroll = scroll.vertical_scroll_offset(0.);
@@ -669,6 +963,7 @@ mod tests {
     fn unfinished_walk_does_not_report_missing_or_partial_folders_as_losses() {
         let mut history = History {
             preview_at: Some(Instant::now()),
+            preview_root: Some(String::new()),
             baseline: 1,
             runs: vec![
                 run(&[("partial", true, 5)]),
@@ -679,7 +974,7 @@ mod tests {
         history.recompare();
         assert_eq!(history.changes.len(), 1);
         assert_eq!(history.changes[0].status, "Pending");
-        history.preview_at = None;
+        history.preview_root = None;
         history.recompare();
         assert!(history.changes.iter().any(|r| r.status == "Removed"));
         assert!(history.changes.iter().any(|r| r.status == "Shrank"));
@@ -727,24 +1022,58 @@ mod tests {
     }
 
     #[test]
-    fn retention_is_global_but_comparisons_are_root_specific_and_clear_is_permanent() {
+    fn retains_per_location_and_deletes_only_the_requested_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        let save = |root: &str, bytes| {
-            update(
-                dir.path(),
-                Some((root.into(), String::new(), bytes, 0, 0, Children::new())),
-            )
-            .unwrap()
+        let record = |root: &str, bytes| (root.into(), String::new(), bytes, 0, 0, Children::new());
+        let mut records: Vec<Record> = (1..=RUNS as u64).rev().map(|v| record("a", v)).collect();
+        records.push(record("b", 1));
+        fs::write(dir.path().join(FILE), serde_json::to_vec(&records).unwrap()).unwrap();
+        let saved = update(dir.path(), Request::Save(record("a", 31))).unwrap();
+        assert_eq!(saved["a"].len(), 30);
+        assert_eq!(saved["a"].last().unwrap().bytes, 2);
+        assert_eq!(saved["b"][0].bytes, 1);
+        update(
+            dir.path(),
+            Request::Delete(vec![record("a", 30), record("a", 28)]),
+        )
+        .unwrap();
+        let loaded = update(dir.path(), Request::Load).unwrap();
+        assert_eq!(loaded["a"][0].bytes, 31);
+        assert_eq!(loaded["a"][1].bytes, 29);
+        assert_eq!(loaded["a"][2].bytes, 27);
+        assert_eq!(loaded["b"][0].bytes, 1);
+        update(dir.path(), Request::Clear).unwrap();
+        assert!(update(dir.path(), Request::Load).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bounded_storage_preserves_whole_newest_records() {
+        let rows: Vec<Record> = (1..4)
+            .map(|v| ("root".into(), String::new(), v, 0, 0, Children::new()))
+            .collect();
+        let expected = serde_json::to_vec(&rows[..2]).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(write_records(&mut out, &rows, expected.len()).unwrap(), 2);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn saved_pair_is_independent_of_stopped_preview() {
+        let mut history = History {
+            preview_root: Some("a".into()),
+            root: "a".into(),
+            latest: 1,
+            baseline: 2,
+            runs: vec![run(&[]), run(&[("dir", true, 4)]), run(&[("dir", true, 8)])],
+            ..Default::default()
         };
-        save("a", 1);
-        save("a", 2);
-        for _ in 0..RUNS - 2 {
-            save("b", 3);
-        }
-        let runs = save("a", 4);
-        assert_eq!(runs.iter().map(|r| r.bytes).collect::<Vec<_>>(), [4, 2]);
-        update(dir.path(), None).unwrap();
-        assert_eq!(save("b", 5).len(), 1);
-        assert_eq!(save("a", 6).len(), 1);
+        history.recompare();
+        assert_eq!(history.changes[0].status, "Shrank");
+        history.locations.insert("b".into(), vec![run(&[])]);
+        history.select_root("b".into());
+        assert!(!history.partial());
+        history.select_root("a".into());
+        assert!(history.partial());
+        assert!(history.changes.is_empty());
     }
 }

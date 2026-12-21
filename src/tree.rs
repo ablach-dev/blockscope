@@ -235,11 +235,19 @@ impl Tree {
     pub fn footer(&self) -> String {
         if self.cleanup.active {
             return format!(
-                "{} matching files  ·  {} indexed  ·  {} skipped",
+                "{} matching {}  ·  {} indexed  ·  {} skipped",
                 number(self.cleanup.matches.len() as u64),
+                if self.cleanup.matches.len() == 1 {
+                    "file"
+                } else {
+                    "files"
+                },
                 number(self.stat("files")),
                 number(self.stat("skipped"))
             );
+        }
+        if self.view == View::History {
+            return self.history.footer();
         }
         if self.view != View::Tree {
             return format!(
@@ -353,6 +361,60 @@ impl Tree {
         );
     }
 
+    pub fn managing_history(&self) -> bool {
+        self.history.managing()
+    }
+
+    pub fn history_dialog(&mut self, ctx: &egui::Context) {
+        self.history.show_manager(ctx);
+    }
+
+    pub fn browsing_history(&self) -> bool {
+        self.view == View::History
+    }
+
+    pub fn home_history(&mut self, ui: &mut Ui, rect: Rect) -> bool {
+        if self.view != View::History {
+            let link = Rect::from_min_size(rect.left_bottom() + vec2(0., 14.), vec2(104., 32.));
+            if button(ui, link, "open_history", "History").clicked()
+                || ui.is_enabled()
+                    && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Num5))
+            {
+                self.view = View::History;
+                self.history.load(ui.ctx(), String::new());
+                ui.ctx().request_repaint();
+            }
+            return false;
+        }
+        let top = band(rect, rect.top(), 34.);
+        text(
+            ui.painter(),
+            top,
+            Align2::LEFT_CENTER,
+            "History",
+            22.,
+            WHITE,
+        );
+        if button(
+            ui,
+            column(top, top.right() - 80., 80.),
+            "history_back",
+            "Back",
+        )
+        .clicked()
+            || ui.is_enabled() && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.view = View::Tree;
+            ui.ctx().request_repaint();
+        }
+        self.history.show(
+            ui,
+            rect.with_min_y(top.bottom() + 8.)
+                .with_max_y(rect.bottom() + 60.),
+        );
+        true
+    }
+
     pub fn show(&mut self, ui: &mut Ui, rect: Rect, scan: &mut Scan) -> Option<Action> {
         // Never swap the data under a pointer between press and release. Row ids
         // below use permanent slots, so keyboard focus follows reordering too.
@@ -377,7 +439,12 @@ impl Tree {
                 .id_salt(("results", self.stat("session"))),
         );
         child.set_clip_rect(ui.clip_rect().intersect(rect));
-        if !self.recorded && !self.live() && !scan.stopped && scan.error.is_none() {
+        if !self.recorded
+            && !self.live()
+            && !scan.stopped
+            && scan.error.is_none()
+            && !self.managing_history()
+        {
             self.recorded = true;
             self.history.record(
                 scan,
@@ -391,7 +458,14 @@ impl Tree {
             return self.cleanup.show(&mut child, rect, scan, self.live());
         }
         let rect = self.navigation(&mut child, rect, scan);
-        if self.live() && self.view == View::History {
+        if scan.error.is_some() && !self.recorded {
+            self.recorded = true;
+            self.history
+                .load(ui.ctx(), scan.root.to_string_lossy().into_owned());
+        } else if (self.live() || scan.stopped)
+            && scan.error.is_none()
+            && self.view == View::History
+        {
             self.history.preview(
                 scan,
                 ui.ctx(),
@@ -405,7 +479,7 @@ impl Tree {
         child.set_clip_rect(rect);
         match self.view {
             View::Tree => {}
-            View::History => return self.history.show(&mut child, rect, scan),
+            View::History => return self.history.show(&mut child, rect),
             View::Treemap => return self.treemap.show(&mut child, rect, scan),
             View::Largest | View::Types => {
                 return self
@@ -1257,7 +1331,7 @@ fn panel(p: &Painter, rect: Rect) {
     border(p, rect, LINE);
 }
 
-fn text(
+pub(super) fn text(
     p: &Painter,
     rect: Rect,
     align: Align2,

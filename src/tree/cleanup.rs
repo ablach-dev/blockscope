@@ -377,19 +377,16 @@ impl Cleanup {
             }
         }
         let selected = !self.selected.is_empty();
-        let summary = if selected {
-            format!(
-                "{} selected  /  {}",
-                number(self.selected.len() as u64),
-                size(self.selected_bytes)
-            )
-        } else {
-            format!(
-                "{} files  /  {}",
-                number(self.matches.len() as u64),
-                size(self.total)
-            )
-        };
+        let summary = format!(
+            "{} {}  ·  {}",
+            number(self.matches.len() as u64),
+            if self.matches.len() == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            size(self.total)
+        );
         text(
             p,
             line.with_min_x(line.left() + 120.)
@@ -422,16 +419,52 @@ impl Cleanup {
         } else {
             scope
         };
+        let area = location;
+        if text(p, area, Align2::LEFT_CENTER, &hint, 14., MUTED) {
+            ui.interact(area, ui.id().with("root"), Sense::hover())
+                .on_hover_text(hint);
+        }
+        let controls = band(rect, top.bottom() + 12., if narrow { 91. } else { 58. });
+        // Anchor actions below the list so selecting a row doesn't move it between clicks.
+        let mut list_bottom = rect.bottom();
         if selected {
-            if button(
-                ui,
-                column(location, location.right() - 132., 132.),
-                "review",
-                "Review files",
-            )
-            .clicked()
-                || (ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Delete)))
-            {
+            let selection = band(rect, rect.bottom() - 52., 52.);
+            panel(p, selection);
+            let row = selection.shrink2(vec2(12., 9.));
+            let review = column(row, row.right() - 138., 138.);
+            let clear = column(row, review.left() - 156., 148.);
+            text(
+                p,
+                row.with_max_x(clear.left() - 8.),
+                Align2::LEFT_CENTER,
+                format!(
+                    "{} selected  ·  {}",
+                    number(self.selected.len() as u64),
+                    size(self.selected_bytes)
+                ),
+                15.,
+                WHITE,
+            );
+            list_bottom = selection.top() - 6.;
+            let response = button(ui, review, "review", "");
+            p.rect_filled(
+                review,
+                0,
+                if response.hovered() || response.has_focus() {
+                    WHITE
+                } else {
+                    INK
+                },
+            );
+            text(
+                p,
+                review,
+                Align2::CENTER_CENTER,
+                "Review files →",
+                15.,
+                Color32::BLACK,
+            );
+            if response.clicked() || (ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Delete))) {
                 return Some(Action::Review(
                     self.matches
                         .iter()
@@ -440,23 +473,10 @@ impl Cleanup {
                         .collect(),
                 ));
             }
-            if button(
-                ui,
-                column(location, location.right() - 206., 66.),
-                "clear_selection",
-                "Clear",
-            )
-            .clicked()
-            {
+            if button(ui, clear, "clear_selection", "Clear selection").clicked() {
                 self.clear_selection();
             }
         }
-        let area = location.with_max_x(location.right() - if selected { 216. } else { 0. });
-        if text(p, area, Align2::LEFT_CENTER, &hint, 14., MUTED) {
-            ui.interact(area, ui.id().with("root"), Sense::hover())
-                .on_hover_text(hint);
-        }
-        let controls = band(rect, top.bottom() + 12., if narrow { 91. } else { 58. });
         panel(p, controls);
         let row = band(controls.shrink2(vec2(14., 0.)), controls.top() + 11., 36.);
         let was_oldest = self.oldest;
@@ -591,7 +611,7 @@ impl Cleanup {
             self.reset_scroll = true;
         }
         let changed = std::mem::take(&mut self.reset_scroll);
-        let body = rect.with_min_y(header.bottom());
+        let body = rect.with_min_y(header.bottom()).with_max_y(list_bottom);
         if self.matches.is_empty() {
             let message = if let Some(error) = &scan.error {
                 error.as_str()

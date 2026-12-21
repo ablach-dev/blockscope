@@ -45,7 +45,7 @@ pub enum Command {
     Install(Release),
 }
 
-enum Decision {
+pub(crate) enum Decision {
     Keep,
     Cancel,
     Accept,
@@ -72,7 +72,7 @@ pub(crate) fn modified(ms: u64) -> Option<String> {
     ))
 }
 
-fn panel(padding: i8) -> Frame {
+pub(crate) fn panel(padding: i8) -> Frame {
     Frame::NONE
         .fill(Color32::from_gray(10))
         .stroke(Stroke::new(1_f32, Color32::from_gray(64)))
@@ -132,13 +132,18 @@ fn menu_row(ui: &mut Ui, label: &str, allowed: bool, delete: bool) -> bool {
     allowed && b.clicked()
 }
 
-fn actions(ui: &mut Ui, cancel: &str, accept: &str) -> Decision {
+pub(crate) fn actions(ui: &mut Ui, cancel: &str, accept: &str) -> Decision {
+    actions_enabled(ui, cancel, accept, true)
+}
+
+fn actions_enabled(ui: &mut Ui, cancel: &str, accept: &str, enabled: bool) -> Decision {
     ui.separator();
     ui.add_space(3.);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if !accept.is_empty()
             && ui
-                .add(
+                .add_enabled(
+                    enabled,
                     Button::new(RichText::new(accept).color(Color32::BLACK))
                         .fill(Color32::WHITE)
                         .min_size(vec2(80., 38.)),
@@ -207,7 +212,8 @@ impl Dialog {
                     if route == "recycle"
                         && let Some(reason) = protected
                     {
-                        ui.small(reason);
+                        ui.add(Label::new(RichText::new(reason).small().weak()).truncate())
+                            .on_hover_text(reason);
                     }
                 }
             });
@@ -247,7 +253,7 @@ impl Dialog {
                             ui.set_width(210.);
                             ui.spacing_mut().item_spacing.y = 1.;
                             let copy = menu_row(ui, "Copy paths", true, false);
-                            let delete = menu_row(ui, "Delete…", true, false);
+                            let delete = menu_row(ui, "Delete…", true, true);
                             (copy, delete)
                         })
                         .inner
@@ -318,7 +324,7 @@ impl Dialog {
                         ScrollArea::vertical().max_height(180.).show(ui, |ui| {
                             ui.add(Label::new(message.as_str()).wrap().selectable(true));
                         });
-                        actions(ui, "Done", "")
+                        actions(ui, "Close", "")
                     }
                     Self::BatchConfirm(items) => {
                         heading(ui, "Move to Recycle Bin?");
@@ -328,9 +334,9 @@ impl Dialog {
                             if items.len() == 1 { "item" } else { "items" }
                         ));
                         if items.iter().any(|i| i.folder) {
-                            ui.weak("Folders include all contents, even files not yet scanned.");
+                            ui.weak("Includes folder contents, even unscanned files.");
                         }
-                        ScrollArea::vertical().max_height(154.).show_rows(
+                        ScrollArea::vertical().max_height(138.).show_rows(
                             ui,
                             40.,
                             items.len(),
@@ -380,18 +386,21 @@ impl Dialog {
                         });
                         actions(ui, "Cancel", "Move to Recycle Bin")
                     }
-                    Self::Rename(_, name) => {
+                    Self::Rename(item, name) => {
                         heading(ui, "Rename");
+                        detail(ui, "Current", &item.name);
                         let input = ui.add(
                             TextEdit::singleline(name)
+                                .hint_text("Enter a name")
                                 .desired_width(f32::INFINITY)
                                 .margin(Margin::symmetric(10, 9)),
                         );
-                        if input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        let valid = !name.trim().is_empty();
+                        if valid && input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             return Decision::Accept;
                         }
                         input.request_focus();
-                        actions(ui, "Cancel", "Rename")
+                        actions_enabled(ui, "Cancel", "Rename", valid)
                     }
                     Self::Properties(item) => {
                         heading(ui, "Properties");
@@ -429,7 +438,7 @@ impl Dialog {
                         ui.separator();
                         ScrollArea::vertical()
                             .id_salt(*page)
-                            .max_height((ctx.screen_rect().height() - 245.).min(520.))
+                            .max_height((ctx.screen_rect().height() - 270.).min(520.))
                             .show(ui, |ui| {
                                 ui.add(Label::new(text).wrap().selectable(true));
                             });

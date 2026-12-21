@@ -38,7 +38,7 @@ impl Tree {
         p.hline(strip.x_range(), strip.bottom(), Stroke::new(1_f32, LINE));
         let width = (strip.width() / 5.).min(128.);
         let pad = if width < 122. { 9. } else { 12. };
-        if scan.error.is_some() || (scan.stopped && self.view == View::History) {
+        if scan.error.is_some() && self.view != View::History {
             self.view = View::Tree;
         }
         for (idx, (view, title, key)) in [
@@ -51,8 +51,7 @@ impl Tree {
         .into_iter()
         .enumerate()
         {
-            let enabled = view == View::Tree
-                || (scan.error.is_none() && (view != View::History || !scan.stopped));
+            let enabled = matches!(view, View::Tree | View::History) || scan.error.is_none();
             let r = column(strip, strip.left() + idx as f32 * width, width);
             let response = ui.interact(
                 r,
