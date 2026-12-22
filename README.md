@@ -14,7 +14,7 @@ A portable, native Rust disk usage analyzer for Windows. Find large folders in a
 
 Download **Blockscope.exe** and run it from a folder you can write to. No installer, administrator privileges, or WebView2 runtime is required. The native interface uses egui and OpenGL, with Geist Pixel embedded in the executable.
 
-Blockscope opens centered on its monitor without scanning anything. Click **Select location**, press **Ctrl+O**, or drop one folder or drive onto the window. Results appear as the scanner finds entries.
+Blockscope remembers your last window size and whether it was maximized. Normal windows reopen centered and fit within the monitor's work area. No scan starts automatically. Click **Select location**, press **Ctrl+O**, or drop one folder or drive onto the window. Results appear as the scanner finds entries.
 
 Switch views at any time with the tabs or **Ctrl+1** through **Ctrl+5**. Results update as the scan progresses.
 
@@ -51,7 +51,7 @@ Select **Cleanup** in the results toolbar to review files across all subfolders.
 
 Sizes are logical file lengths, not allocated disk space. Shares are relative to the selected scan root. Hard links can be counted more than once; compressed and sparse files may occupy less space than shown. Inaccessible entries and reparse points, including directory junctions, are skipped rather than followed. The footer reports the skipped count.
 
-For an entire drive or network share, **Tree** also shows the space available to you and the percentage used when Windows reports capacity. Hover for exact byte counts. The bar turns amber below 10% free. Capacity refreshes after cleanup; files in the Recycle Bin may still occupy space. Folder scans omit the indicator.
+For an entire drive or network share, **Tree** also shows the space available to you and the percentage used when Windows reports capacity. The bar turns amber below 10% free. Capacity refreshes after cleanup; files in the Recycle Bin may still occupy space. Folder scans omit the indicator.
 
 ## File safety
 

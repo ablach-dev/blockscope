@@ -1155,20 +1155,6 @@ fn capacity_bar(ui: &Ui, rect: Rect, root: &std::path::Path, space: crate::scan:
             if space.low() { color } else { MUTED },
         );
     }
-    let hover = ui.interact(
-        rect.with_min_y(line.top()),
-        ui.id().with("capacity"),
-        Sense::hover(),
-    );
-    if hover.hovered() {
-        hover.on_hover_text(format!(
-            "{}\nUsed: {} bytes\nAvailable: {} bytes\nTotal: {} bytes",
-            root.display(),
-            number(used),
-            number(space.free),
-            number(space.total)
-        ));
-    }
 }
 
 struct Columns {

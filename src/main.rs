@@ -168,6 +168,7 @@ enum Event {
 
 struct App {
     dimensions: Vec2,
+    maximized: bool,
     scan: Option<Scan>,
     session: u64,
     tree: tree::Tree,
@@ -184,9 +185,16 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, prefs: Value) -> Self {
         let dimensions = dimensions(&prefs);
         chrome::setup(cc, dimensions);
+        // Establish the centered restore rectangle before maximizing.
+        let maximized = prefs["maximized"] == true;
+        if maximized {
+            cc.egui_ctx
+                .send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
         let (tx, rx) = mpsc::channel();
         let app = Self {
             dimensions,
+            maximized,
             scan: None,
             session: 0,
             tree: tree::Tree::from_preferences(&prefs),
@@ -461,6 +469,7 @@ impl Drop for App {
         let mut prefs = self.tree.preferences();
         prefs["width"] = json!(self.dimensions.x);
         prefs["height"] = json!(self.dimensions.y);
+        prefs["maximized"] = json!(self.maximized);
         let save = || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir)?;
             let file = tempfile::NamedTempFile::new_in(&dir)?;
@@ -487,14 +496,20 @@ impl eframe::App for App {
             self.dialog = self.release.take().map(Dialog::Update);
         }
         let mut close = ctx.input(|i| i.viewport().close_requested());
-        if let Some(size) = ctx.input(|i| {
+        ctx.input(|i| {
             let v = i.viewport();
-            v.inner_rect.map(|r| r.size()).filter(|s| {
-                v.maximized != Some(true) && v.minimized != Some(true) && s.x >= 650. && s.y >= 480.
-            })
-        }) {
-            self.dimensions = size;
-        }
+            if v.minimized == Some(true) {
+                return;
+            }
+            self.maximized = v.maximized.unwrap_or(self.maximized);
+            if !self.maximized
+                && let Some(rect) = v.inner_rect
+                && rect.width() >= 650.
+                && rect.height() >= 480.
+            {
+                self.dimensions = rect.size();
+            }
+        });
         let mut action = None;
         let interactive = !managing && self.dialog.is_none() && self.recycling.is_none();
         if interactive {
