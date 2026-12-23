@@ -161,6 +161,7 @@ fn install_update(
 }
 
 enum Event {
+    Indexed(Option<(usize, usize)>, std::io::Result<()>),
     Checked(Option<update::Release>),
     Downloaded(update::Release, std::io::Result<tempfile::NamedTempFile>),
     Recycling(usize, usize),
@@ -239,6 +240,27 @@ impl App {
     fn event(&mut self, event: Event, ctx: &Context, window: &eframe::Frame) {
         match event {
             Event::Checked(release) => self.release = release,
+            Event::Indexed(folder, result) => {
+                self.dialog = None;
+                match result {
+                    Ok(()) => {
+                        let scan = self.scan.as_mut().unwrap();
+                        if let Some(key) = folder {
+                            self.session += 1;
+                            scan.session = self.session;
+                            self.tree.after_rescan(key);
+                            self.toast =
+                                Some(("Folder refreshed · Logical size".into(), Instant::now()));
+                        } else {
+                            self.tree.change_sizes();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        self.dialog = Some(Dialog::Message("Scan update failed", e.to_string()))
+                    }
+                }
+            }
             Event::Downloaded(release, result) => {
                 self.dialog = match result.and_then(|file| install_update(window, file.path())) {
                     Ok(Some(path)) => match release
@@ -287,6 +309,48 @@ impl App {
                 }
             }
         }
+    }
+
+    fn update_index(
+        &mut self,
+        ctx: &Context,
+        folder: Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        let scan = self.scan.as_ref().unwrap();
+        if scan.worker.is_some() || scan.stopped || scan.error.is_some() {
+            return Err("Finish a full scan first.".into());
+        }
+        if folder.is_none() && scan.progress.storage_summary().is_some() {
+            scan.progress.logical();
+            self.tree.change_sizes();
+            return Ok(());
+        }
+        let root = scan.root.clone();
+        let index = scan.progress.clone();
+        let cancel = Arc::new(Progress::default());
+        let worker = cancel.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(move || {
+                let result = match folder {
+                    Some((parent, slot)) => index.rescan_folder(&root, parent, slot, &worker),
+                    None => index.measure(&root, &worker.stop),
+                };
+                let _ = tx.send(Event::Indexed(folder, result));
+                repaint.request_repaint();
+            })
+            .map_err(|e| e.to_string())?;
+        self.dialog = Some(Dialog::Working(
+            if folder.is_some() {
+                "Rescanning folder"
+            } else {
+                "Measuring size on disk"
+            },
+            cancel,
+        ));
+        Ok(())
     }
 
     fn action(
@@ -341,6 +405,8 @@ impl App {
             }
             Action::Clear => self.reset(None),
             Action::Refresh => self.rescan(None),
+            Action::Measure => self.update_index(ctx, None)?,
+            Action::Rescan(parent, slot) => self.update_index(ctx, Some((parent, slot)))?,
             Action::Back => self.tree.travel(self.scan.as_mut().unwrap(), false),
             Action::Reveal(parent, slot) => {
                 self.tree
@@ -374,6 +440,12 @@ impl App {
                 let path = scan.progress.target(&scan.root, parent, slot)?;
                 let info = items::action("details", &path, "")?;
                 let item = Item {
+                    rescan: files.is_some()
+                        && scan.worker.is_none()
+                        && !scan.stopped
+                        && self.tree.in_tree(),
+                    allocated: !self.tree.cleanup.active
+                        && scan.progress.storage_summary().is_some(),
                     parent,
                     slot,
                     name,
@@ -449,6 +521,9 @@ impl App {
                 self.tree
                     .reveal(self.scan.as_mut().unwrap(), parent, slot)?
             }
+            dialogs::Command::Rescan(parent, slot) => {
+                self.update_index(ctx, Some((parent, slot)))?
+            }
             dialogs::Command::Batch(items) => {
                 let label = format!("{} selected items", items.len());
                 self.recycle(ctx, items.into_iter().map(|item| item.key).collect(), label);
@@ -489,6 +564,9 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        if let Some(Dialog::Working(_, cancel)) = &self.dialog {
+            cancel.stop.store(true, Relaxed);
+        }
         let Some(dir) = data_dir() else { return };
         let mut prefs = self.tree.preferences();
         prefs["width"] = json!(self.dimensions.x);

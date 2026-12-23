@@ -13,6 +13,8 @@ pub struct Item {
     pub bytes: u64,
     pub files: Option<u64>,
     pub info: serde_json::Value,
+    pub rescan: bool,
+    pub allocated: bool,
 }
 impl Item {
     pub fn protection(&self) -> Option<&str> {
@@ -24,6 +26,7 @@ impl Item {
 }
 
 pub enum Dialog {
+    Working(&'static str, std::sync::Arc<crate::Progress>),
     Notes,
     Skipped(crate::skipped::Report),
     BatchMenu(Vec<crate::tree::BatchItem>, Pos2),
@@ -40,6 +43,7 @@ pub enum Dialog {
     Message(&'static str, String),
 }
 pub enum Command {
+    Rescan(usize, usize),
     Reveal(usize, usize),
     Batch(Vec<crate::tree::BatchItem>),
     Apply(crate::tree::cleanup::Filters),
@@ -253,13 +257,14 @@ impl Dialog {
                     ("open", "Open"),
                     ("reveal", "Show in Explorer"),
                     ("tree", "Show in Tree"),
+                    ("rescan", "Rescan folder"),
                     ("copy", "Copy"),
                     ("copyPath", "Copy as path"),
                     ("rename", "Rename…"),
                     ("recycle", "Delete…"),
                     ("properties", "Properties"),
                 ] {
-                    if route == "tree" && !reveal {
+                    if route == "tree" && !reveal || route == "rescan" && !item.rescan {
                         continue;
                     }
                     if route == "copy" || route == "properties" {
@@ -282,6 +287,7 @@ impl Dialog {
         });
         match chosen {
             Some("tree") => (None, Some(Command::Reveal(item.parent, item.slot))),
+            Some("rescan") => (None, Some(Command::Rescan(item.parent, item.slot))),
             Some("recycle") => (Some(Self::Confirm(item)), None),
             Some("properties") => (Some(Self::Properties(item)), None),
             Some("rename") => {
@@ -380,6 +386,16 @@ impl Dialog {
                 }
                 match &mut self {
                     Self::Notes => release_notes(ui),
+                    Self::Working(title, cancel) => {
+                        ui.heading(*title);
+                        progress(ui);
+                        if cancel.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            ui.weak("Stopping…");
+                            Decision::Keep
+                        } else {
+                            actions(ui, "Cancel", "")
+                        }
+                    }
                     Self::Update(r) => {
                         ui.heading("Update available");
                         ui.label(format!("Blockscope {} is ready to install.", r.version));
@@ -479,7 +495,11 @@ impl Dialog {
                         heading(ui, "Properties");
                         detail(ui, "Name", &item.name);
                         detail(ui, "Path", item.path());
-                        detail(ui, "Size", &crate::tree::size(item.bytes));
+                        detail(
+                            ui,
+                            if item.allocated { "On disk" } else { "Size" },
+                            &crate::tree::size(item.bytes),
+                        );
                         if let Some(n) = item.files {
                             detail(ui, "Files", &n.to_string());
                         }
@@ -524,6 +544,14 @@ impl Dialog {
                     Self::Menu(..) | Self::Review(_) | Self::Skipped(_) => unreachable!(),
                 }
             });
+        if let Self::Working(_, cancel) = &self {
+            if response.should_close() || matches!(response.inner, Decision::Cancel) {
+                cancel
+                    .stop
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return (Some(self), None);
+        }
         if !matches!(self, Self::Downloading)
             && (response.should_close() || matches!(response.inner, Decision::Cancel))
         {

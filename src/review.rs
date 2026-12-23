@@ -1,19 +1,14 @@
 use crate::{
     items,
-    scan::{Candidate, Progress},
+    scan::{Candidate, Progress, cloud::open_local},
     tree::size,
 };
 use eframe::egui::*;
 use std::{
-    fs::File,
     io::Read,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
 const LINE: Color32 = Color32::from_gray(48);
@@ -79,21 +74,10 @@ fn inspect(
     if path != file.path {
         return Err("Path changed since the scan.".into());
     }
+    let (mut input, _) = open_local(&path, file.bytes).map_err(|e| e.to_string())?;
     let details = items::action("details", &path, "")?;
     if let Some(reason) = details["protected"].as_str() {
         return Err(reason.into());
-    }
-    let mut input = File::options()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    let meta = input.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file()
-        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || meta.len() != file.bytes
-    {
-        return Err("File changed since the scan.".into());
     }
     // Check actual read access, but fetch content only for the focused row.
     if !preview {

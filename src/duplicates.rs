@@ -1,15 +1,11 @@
-use crate::scan::{MIB, Progress};
+use crate::scan::{MIB, Progress, cloud::open_local};
 use eframe::egui::Context;
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
     collections::HashMap,
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -17,12 +13,6 @@ use std::{
     },
     thread,
     time::Duration,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_UNPINNED,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-    GetFileInformationByHandle,
 };
 
 #[derive(Default)]
@@ -93,11 +83,6 @@ impl Drop for Job {
 // Cleanup index, parent, slot, logical size. Never use a display path to access a file.
 type Item = (usize, usize, usize, u64);
 const BLOCK: usize = 128 * 1024;
-const NONLOCAL: u32 = FILE_ATTRIBUTE_REPARSE_POINT
-    | FILE_ATTRIBUTE_OFFLINE
-    | FILE_ATTRIBUTE_RECALL_ON_OPEN
-    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-    | FILE_ATTRIBUTE_UNPINNED;
 
 struct Search<'a> {
     root: &'a Path,
@@ -176,23 +161,8 @@ fn detect(root: &Path, progress: &Progress, files: &mut [Item], state: &State) -
 impl Search<'_> {
     fn open(&self, (_, parent, slot, bytes): Item) -> Option<File> {
         let path = self.progress.target(self.root, parent, slot).ok()?;
-        let meta = fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() || meta.len() != bytes || meta.file_attributes() & NONLOCAL != 0 {
-            return None;
-        }
-        // Don't follow a swapped link, hydrate placeholders, or read through a writer.
-        let file = File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the file owns the live handle and info is writable for the call.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-            || info.nNumberOfLinks != 1
-            || info.dwFileAttributes & NONLOCAL != 0
-        {
+        let (file, links) = open_local(&path, bytes).ok()?;
+        if links != 1 {
             return None;
         }
         // Validate the indexed size and timestamps while writes and renames are denied.
@@ -337,7 +307,9 @@ enum Side {
 mod tests {
     use super::*;
     use std::{
+        fs,
         io::{SeekFrom, Write},
+        os::windows::fs::OpenOptionsExt,
         time::UNIX_EPOCH,
     };
 
@@ -416,6 +388,23 @@ mod tests {
         };
         drop(job);
         assert!(detect(root, &progress, &mut files, &state).is_none());
+        assert_eq!(state.read.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn hard_link_added_outside_scan_excludes_a_candidate_before_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("scanned");
+        fs::create_dir(&root).unwrap();
+        for name in ["a", "b"] {
+            fixture(&root, name, MIB, 7);
+        }
+        let (progress, mut files) = scan(&root);
+        fs::hard_link(root.join("a"), tmp.path().join("outside")).unwrap();
+        let state = State::default();
+        let result = detect(&root, &progress, &mut files, &state).unwrap();
+        assert!(result.groups.is_empty());
+        assert_eq!(result.skipped, 1);
         assert_eq!(state.read.load(Relaxed), 0);
     }
 

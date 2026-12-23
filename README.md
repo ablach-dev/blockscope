@@ -21,7 +21,7 @@ Choose **Release notes** beside **Licenses** on the home screen to read what cha
 Switch views at any time with the tabs or **Ctrl+1** through **Ctrl+5**. Results update as the scan progresses.
 
 - **Tree** shows folders and files. Use the inward chevrons to collapse all folders. A rescan restores expanded folders and scroll position when it finishes, but clears selections.
-- **Treemap** sizes tiles by logical bytes. Hover to highlight a tile and see its details. Click a folder or grouped tile to zoom in. Press **+** to reach a group too small to click. Use **Up** or **Root** to go back.
+- **Treemap** sizes tiles by the selected size measure. Hover to highlight a tile and see its details. Click a folder or grouped tile to zoom in. Press **+** to reach a group too small to click. Use **Up** or **Root** to go back.
 - **Largest files** ranks the 500 biggest files across subfolders.
 - **File types** groups files by extension. Click a type to see its largest files, then **Back** to return.
 
@@ -36,6 +36,7 @@ Blockscope keeps up to 30 completed scans per location, with a shared limit of 1
 | Select items | Click a file to highlight it. Ctrl-click toggles files or folders; Shift-click selects a range. Right-click the selection to copy paths or review a deletion. Press Esc to clear. |
 | Work with an item | Right-click for Open, Show in Explorer, Copy, Copy as path, Rename, Delete or Properties. |
 | Change locations | Use the folder icon to start another scan. The home icon clears the results. |
+| Refresh one folder | After a full scan, right-click a folder in Tree and choose **Rescan folder**, or select it and press **Ctrl+Shift+R**. Only that branch is read again. Expanded paths and scroll position are restored. Selections inside the replaced branch are cleared. Use F5 to refresh everything and save a full history snapshot. |
 | Search the whole scan | Click the magnifier or press **Ctrl+Shift+F**. Combine name fragments, `*` wildcards and whole-number size comparisons: `backup *.iso >1gb` or `*.zip <=500mb`. Units are binary. The count includes all matches; the first 2,000 are shown. |
 | Locate a result | Click a search result, or right-click an item in Search, Treemap, Largest files, File types or Cleanup and choose **Show in Tree**. |
 | Go back or forward | Use **Alt+Left** and **Alt+Right**, or the mouse side buttons, to revisit views, treemap zoom levels and file type lists within a scan. |
@@ -54,7 +55,11 @@ Select **Cleanup** in the results toolbar to review files across all subfolders.
 
 ## Reading the numbers
 
-Sizes are logical file lengths, not allocated disk space. Shares are relative to the selected scan root. Hard links can be counted more than once; compressed and sparse files may occupy less space than shown. Inaccessible entries and reparse points, including directory junctions, are skipped rather than followed. Click the skipped count in the footer for a snapshot of the reasons and up to 12 example paths per reason.
+**Logical size** counts each file name at its full length. After a full scan, click **Logical size** in Tree to measure **Size on disk** using Windows allocation metadata. Click again to return. This optional pass can take longer than the original scan. Cancel keeps the previous results.
+
+Tree, Treemap, Largest files, File types and search use the selected measure. Shared hard links count once under the first measured name; other names contribute zero. Unmeasured files are excluded from the byte total. The footer reports both counts. Sparse, compressed and very small files can occupy less space than their logical length. These numbers are not guaranteed savings. History and Cleanup always use logical size. Rescanning or deleting resets the measure to logical size.
+
+Shares are relative to the scan root. Blockscope skips inaccessible entries, reparse points and items Windows marks as offline or requiring recall. The skipped count opens a report with up to 12 examples per reason. Preview and duplicate checks also avoid reading unpinned files.
 
 For an entire drive or network share, **Tree** also shows the space available to you and the percentage used when Windows reports capacity. The bar turns amber below 10% free. Capacity refreshes after cleanup; files in the Recycle Bin may still occupy space. Folder scans omit the indicator.
 

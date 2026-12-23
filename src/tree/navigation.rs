@@ -137,6 +137,18 @@ impl Tree {
         if mods.alt && matches!(key, Key::ArrowLeft | Key::ArrowRight) {
             return none;
         }
+        if key == Key::R
+            && mods.command
+            && mods.shift
+            && self.selected.len() == 1
+            && let Some(&(parent, slot)) = self.selected.iter().next()
+            && self.folders[&parent]
+                .entries
+                .iter()
+                .any(|entry| entry.slot == slot && entry.folder.is_some())
+        {
+            return (Some(Action::Rescan(parent, slot)), None);
+        }
         if key == Key::A && mods.command {
             self.selected.extend(
                 self.lines

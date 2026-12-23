@@ -1,6 +1,9 @@
+pub(crate) mod cloud;
+mod rescan;
 pub(crate) mod search;
 pub(crate) mod skipped;
 pub(super) mod stats;
+mod storage;
 
 use serde_json::{Value, json};
 use skipped::Reason;
@@ -66,6 +69,8 @@ impl Capacity {
 
 #[derive(Default)]
 struct Index {
+    storage: Option<storage::Storage>,
+    skipped_by_folder: std::collections::BTreeMap<(usize, Reason), usize>,
     folders: Vec<Folder>,
     // Stable slots allow cleanup to poll just the newly discovered large files.
     large: Vec<(usize, usize)>,
@@ -148,6 +153,9 @@ impl Progress {
     }
 
     pub fn walk(&self, path: &Path) -> io::Result<()> {
+        if cloud::placeholder(fs::symlink_metadata(path)?.file_attributes()) {
+            return Err(io::Error::other("Choose a folder available offline."));
+        }
         self.refresh_capacity(path);
         self.index.lock().unwrap().folders.push(Folder {
             parent: None,
@@ -169,23 +177,27 @@ impl Progress {
                 Ok(entry) => entry,
                 Err(error) => {
                     // Enumeration failed before Windows provided an entry name.
-                    self.skip(error.kind().into(), true, || folder.to_owned());
+                    self.skip(id, error.kind().into(), true, || folder.to_owned());
                     continue;
                 }
             };
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
                 Err(error) => {
-                    self.skip(error.kind().into(), false, || entry.path());
+                    self.skip(id, error.kind().into(), false, || entry.path());
                     continue;
                 }
             };
             let Ok(name) = entry.file_name().into_string() else {
-                self.skip(Reason::InvalidName, false, || entry.path());
+                self.skip(id, Reason::InvalidName, false, || entry.path());
                 continue;
             };
+            if cloud::placeholder(meta.file_attributes()) {
+                self.skip(id, Reason::Cloud, false, || entry.path());
+                continue;
+            }
             if meta.file_attributes() & 0x400 != 0 {
-                self.skip(Reason::ReparsePoint, false, || entry.path());
+                self.skip(id, Reason::ReparsePoint, false, || entry.path());
                 continue;
             }
             let children = if meta.is_dir() {
@@ -193,7 +205,7 @@ impl Progress {
                 match fs::read_dir(&path) {
                     Ok(items) => Some((items, path)),
                     Err(error) => {
-                        self.skip(error.kind().into(), false, || path);
+                        self.skip(id, error.kind().into(), false, || path);
                         continue;
                     }
                 }
@@ -252,6 +264,7 @@ impl Progress {
     // global counters: an unrelated, still-running subtree may depend on them.
     pub fn remove(&self, mut parent: usize, slot: usize) {
         let mut idx = self.index.lock().unwrap();
+        idx.storage = None;
         let entry = idx.folders[parent].entries[slot]
             .take()
             .expect("validated recycle target");
@@ -286,6 +299,10 @@ impl Progress {
             parent = ancestor;
         }
     }
+    pub(crate) fn logical(&self) {
+        self.index.lock().unwrap().storage = None;
+    }
+
     pub fn snapshot(&self, id: usize, live: bool, ms: u128, session: u64) -> Value {
         let idx = self.index.lock().unwrap();
         let mut totals = Totals::default();
@@ -293,6 +310,7 @@ impl Progress {
         let mut rows = vec![];
         if let Some(folder) = idx.folders.get(id) {
             totals = folder.totals(idx.totals);
+            totals.bytes = idx.display_total(id);
             revision = folder.revision;
             rows.reserve(folder.entries.len());
             for (slot, e) in folder.entries.iter().enumerate() {
@@ -300,7 +318,7 @@ impl Progress {
                 let totals = e.folder().map(|n| idx.folders[n].totals(idx.totals));
                 rows.push(json!([
                     e.name,
-                    totals.map_or(e.size, |t| t.bytes),
+                    idx.display_size(id, slot, e),
                     e.folder(),
                     null,
                     slot,
@@ -422,6 +440,7 @@ impl Progress {
             path.push(&*name);
             let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             if meta.file_attributes() & 0x400 != 0
+                || cloud::placeholder(meta.file_attributes())
                 || meta.creation_time() != created
                 || meta.is_dir() != matches!(kind, Kind::Directory(_))
             {

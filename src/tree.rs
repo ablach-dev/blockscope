@@ -40,6 +40,8 @@ pub enum ItemAction {
 }
 
 pub enum Action {
+    Measure,
+    Rescan(usize, usize),
     Back,
     Search,
     Collapse,
@@ -221,6 +223,7 @@ pub struct Tree {
     current: Option<(usize, usize)>,
     stats: Value,
     capacity: Option<crate::scan::Capacity>,
+    storage: Option<(usize, usize)>,
     updated: Option<Instant>,
     folders: HashMap<usize, Folder>,
     // An expanded folder owns its own pagination limit, including the root.
@@ -249,6 +252,23 @@ impl Tree {
     }
 
     pub fn footer(&self) -> String {
+        if let Some((links, unknown)) = self.storage
+            && !self.cleanup.active
+            && (self.searching || self.view != View::History)
+        {
+            if self.in_tree() && !self.selected.is_empty() {
+                return format!(
+                    "{} selected  ·  {} on disk",
+                    number(self.selected.len() as u64),
+                    size(self.selection_size)
+                );
+            }
+            return format!(
+                "On disk  ·  {} shared links  ·  {} unmeasured",
+                number(links as u64),
+                number(unknown as u64)
+            );
+        }
         if self.cleanup.active {
             return format!(
                 "{} matching {}  ·  {} indexed",
@@ -295,6 +315,7 @@ impl Tree {
         self.folders.clear();
         self.stats = scan.view(0);
         self.capacity = scan.progress.capacity();
+        self.storage = scan.progress.storage_summary();
         if self.cleanup.active {
             self.cleanup.sync(scan);
         }
@@ -309,6 +330,15 @@ impl Tree {
             restore.apply(self, scan);
         }
         self.rebuild(scan);
+        if self.offset.is_some()
+            && self.current.is_some_and(|k| self.selected.contains(&k))
+            && self.storage.is_some()
+        {
+            self.center = self
+                .lines
+                .iter()
+                .position(|l| row_key(l, &self.folders) == self.current);
+        }
         self.updated = Some(Instant::now());
     }
 
@@ -527,11 +557,12 @@ impl Tree {
         let summary_height = if stacked { 192. } else { 102. + font * 1.15 };
         let summary = band(rect, rect.top(), summary_height + extra);
         panel(child.painter(), summary);
-        let jump = self.summary(
+        let (jump, measure) = self.summary(
             &child,
             summary.with_max_y(summary.bottom() - extra),
             stacked,
             font,
+            !scan.stopped && scan.error.is_none() && !self.live(),
         );
         if let Some(space) = self.capacity {
             capacity_bar(
@@ -555,6 +586,9 @@ impl Tree {
             if stacked { 109. } else { 63. },
         );
         let (mut action, filtered) = self.toolbar(&mut child, toolbar, scan, stacked);
+        if measure {
+            action = Some(Action::Measure);
+        }
         if matches!(action, Some(Action::Collapse)) {
             self.collapse(scan);
             action = None;
@@ -1033,7 +1067,15 @@ impl Tree {
         (action, response.changed() || cleared)
     }
 
-    fn summary(&self, ui: &Ui, rect: Rect, narrow: bool, font: f32) -> Option<usize> {
+    fn summary(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        narrow: bool,
+        font: f32,
+        ready: bool,
+    ) -> (Option<usize>, bool) {
+        let mut measure = false;
         let p = ui.painter();
         let ms = self.stat("ms");
         let values = if self.folders[&0].error.is_some() {
@@ -1050,7 +1092,12 @@ impl Tree {
                 },
             ]
         };
-        for (i, (title, value)) in ["LOGICAL SIZE", "FILES", "FOLDERS", "SCAN TIME"]
+        let mode = if self.storage.is_some() {
+            "SIZE ON DISK"
+        } else {
+            "LOGICAL SIZE"
+        };
+        for (i, (title, value)) in [mode, "FILES", "FOLDERS", "SCAN TIME"]
             .into_iter()
             .zip(values)
             .enumerate()
@@ -1077,13 +1124,24 @@ impl Tree {
                 );
             }
             let cell = cell.shrink2(vec2(pad, 0.));
-            label(
-                p,
-                band(cell, cell.top(), 18.),
-                Align2::LEFT_CENTER,
-                title,
-                MUTED,
-            );
+            let heading = band(cell, cell.top(), 18.);
+            let mut color = MUTED;
+            if i == 0 && ready {
+                let response = ui.interact(cell,ui.id().with("size_mode"),Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(if self.storage.is_some() {"Show logical size. Shared allocations count once; unmeasured files are excluded."} else {"Measure size on disk and count hard links once"});
+                if response.hovered() || response.has_focus() {
+                    color = WHITE;
+                }
+                measure = response.clicked();
+                path(
+                    p,
+                    pos2(heading.left() + 113., heading.center().y),
+                    color,
+                    &[(0., -2.), (4., 2.), (8., -2.)],
+                );
+            }
+            label(p, heading, Align2::LEFT_CENTER, title, color);
             text(
                 p,
                 band(cell, cell.top() + 24., font * 1.15),
@@ -1164,7 +1222,7 @@ impl Tree {
             }
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
-        target
+        (target, measure)
     }
 }
 

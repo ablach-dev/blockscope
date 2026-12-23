@@ -130,9 +130,7 @@ impl Matches {
         let Some(entry) = &idx.folders[parent].entries[slot] else {
             return false;
         };
-        let bytes = entry
-            .folder()
-            .map_or(entry.size, |id| idx.folders[id].totals(idx.totals).bytes);
+        let bytes = idx.display_size(parent, slot, entry);
         if !self.query.matches(&entry.name, bytes, &mut self.scratch) {
             return false;
         }
@@ -222,7 +220,7 @@ impl Matches {
             slot,
             name: entry.name.to_string(),
             directory,
-            bytes: totals.map_or(entry.size, |t| t.bytes),
+            bytes: idx.display_size(parent, slot, entry),
             files: totals.map(|t| t.files as u64),
         })
     }

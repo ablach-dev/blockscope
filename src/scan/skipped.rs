@@ -10,6 +10,7 @@ pub(crate) enum Reason {
     ReadError,
     InvalidName,
     ReparsePoint,
+    Cloud,
 }
 
 impl From<ErrorKind> for Reason {
@@ -46,11 +47,13 @@ impl Counts {
 impl Progress {
     pub(super) fn skip(
         &self,
+        folder: usize,
         reason: Reason,
         containing_folder: bool,
         path: impl FnOnce() -> PathBuf,
     ) {
         let mut idx = self.index.lock().unwrap();
+        *idx.skipped_by_folder.entry((folder, reason)).or_default() += 1;
         let group = idx.skipped.0.entry(reason).or_default();
         group.count += 1;
         if group.samples.len() < LIMIT {
@@ -74,18 +77,19 @@ mod tests {
     fn sample_limit_is_per_reason_and_does_not_cap_footer_total() {
         let progress = Progress::default();
         for i in 0..LIMIT {
-            progress.skip(Reason::ReparsePoint, false, || {
+            progress.skip(1, Reason::ReparsePoint, false, || {
                 format!(r"C:\links\{i}").into()
             });
         }
-        progress.skip(Reason::ReparsePoint, false, || {
+        progress.skip(2, Reason::ReparsePoint, false, || {
             panic!("sample limit reached")
         });
-        progress.skip(ErrorKind::PermissionDenied.into(), false, || {
+        progress.skip(2, Reason::Cloud, false, || r"C:\cloud".into());
+        progress.skip(0, ErrorKind::PermissionDenied.into(), false, || {
             r"C:\private".into()
         });
-        progress.skip(ErrorKind::NotFound.into(), false, || r"C:\gone".into());
-        progress.skip(ErrorKind::Other.into(), true, || r"C:\folder".into());
+        progress.skip(0, ErrorKind::NotFound.into(), false, || r"C:\gone".into());
+        progress.skip(0, ErrorKind::Other.into(), true, || r"C:\folder".into());
         let counts = progress.skipped();
         let links = &counts.0[&Reason::ReparsePoint];
         assert_eq!(links.count, LIMIT + 1);
@@ -96,6 +100,10 @@ mod tests {
         );
         assert_eq!(counts.0[&Reason::Disappeared].count, 1);
         assert!(counts.0[&Reason::ReadError].samples[0].containing_folder);
-        assert_eq!(progress.snapshot(0, true, 0, 1)["skipped"], LIMIT + 4);
+        assert_eq!(progress.snapshot(0, true, 0, 1)["skipped"], LIMIT + 5);
+        let idx = progress.index.lock().unwrap();
+        assert_eq!(idx.skipped_by_folder[&(1, Reason::ReparsePoint)], LIMIT);
+        assert_eq!(idx.skipped_by_folder[&(2, Reason::ReparsePoint)], 1);
+        assert_eq!(idx.skipped_by_folder[&(2, Reason::Cloud)], 1);
     }
 }

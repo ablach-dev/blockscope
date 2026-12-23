@@ -87,11 +87,12 @@ impl Ranking {
                 self.stack.push((child, 0));
                 continue;
             }
-            if !include(extension(&entry.name, &mut scratch), entry.size) {
+            let bytes = idx.display_size(parent, slot, entry);
+            if !include(extension(&entry.name, &mut scratch), bytes) {
                 continue;
             }
             let hit = Hit {
-                size: Reverse(entry.size),
+                size: Reverse(bytes),
                 parent,
                 slot,
             };

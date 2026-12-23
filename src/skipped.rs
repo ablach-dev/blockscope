@@ -48,6 +48,7 @@ impl Report {
                         for (reason, group) in &self.counts.0 {
                             let title = match reason {
                                 Reason::AccessDenied => "Access denied",
+                                Reason::Cloud => "Cloud placeholders and offline items",
                                 Reason::Disappeared => "No longer found during scan",
                                 Reason::ReadError => "Other read errors",
                                 Reason::InvalidName => {

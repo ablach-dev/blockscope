@@ -167,6 +167,45 @@ impl Tree {
         self.rebuild(scan);
     }
 
+    pub(crate) fn change_sizes(&mut self) {
+        self.updated = None;
+        self.analysis = Default::default();
+        self.treemap.dirty = true;
+        self.search.invalidate();
+        self.offset = Some(self.scroll);
+    }
+
+    pub(crate) fn after_rescan(&mut self, key: (usize, usize)) {
+        // Read only the cached, pre-merge rows here. Slots under the refreshed
+        // directory can already refer to unrelated files in the new index.
+        let mut next = self.for_rescan(None);
+        next.history = std::mem::take(&mut self.history);
+        next.recorded = true;
+        next.cleanup = std::mem::take(&mut self.cleanup);
+        next.cleanup.clear_results();
+        next.search = std::mem::take(&mut self.search);
+        next.search.invalidate();
+        let mut depth = None;
+        for line in &self.lines {
+            if depth.is_some_and(|d| line.depth > d) {
+                continue;
+            }
+            depth = None;
+            let Some(k) = row_key(line, &self.folders) else {
+                continue;
+            };
+            if k == key {
+                depth = Some(line.depth);
+            }
+            if self.selected.contains(&k) {
+                next.selected.insert(k);
+            }
+        }
+        next.current = self.current.filter(|k| next.selected.contains(k));
+        next.anchor = self.anchor.filter(|k| next.selected.contains(k));
+        *self = next;
+    }
+
     pub(crate) fn for_rescan(&mut self, rename: Option<((usize, usize), String)>) -> Self {
         let mut next = Self::from_preferences(&self.preferences());
         next.filter = std::mem::take(&mut self.filter);
@@ -243,6 +282,36 @@ mod tests {
         next.collapse(&mut scan);
         assert_eq!(next.lines.len(), 2);
         assert_eq!(next.offset, Some(0.));
+    }
+
+    #[test]
+    fn folder_refresh_preserves_outside_selection_but_not_reused_child_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("dir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("before"), b"before").unwrap();
+        std::fs::write(root.path().join("peer"), b"a").unwrap();
+        let mut scan = completed(root.path());
+        let mut tree = Tree::default();
+        tree.refresh(&mut scan);
+        let dir = &tree.folders[&0].entries[0];
+        let key = (0, dir.slot);
+        tree.open.insert(dir.folder.unwrap(), PAGE);
+        tree.rebuild(&mut scan);
+        tree.select_row(1, false, false);
+        tree.select_row(2, true, false);
+        std::fs::remove_file(sub.join("before")).unwrap();
+        std::fs::write(sub.join("after"), b"after").unwrap();
+        scan.progress
+            .rescan_folder(root.path(), 0, key.1, &Default::default())
+            .unwrap();
+        tree.after_rescan(key);
+        tree.refresh(&mut scan);
+        assert_eq!(tree.lines.len(), 3);
+        assert_eq!(tree.stat("bytes"), 6);
+        assert_eq!(tree.targets(&scan).len(), 1);
+        assert_eq!(tree.targets(&scan)[0].path, root.path().join("peer"));
+        assert!(tree.recorded);
     }
 
     #[test]
