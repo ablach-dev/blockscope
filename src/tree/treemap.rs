@@ -12,6 +12,12 @@ pub(super) struct Treemap {
     tiles: Vec<Tile>,
 }
 
+pub(super) struct Location {
+    folders: Vec<usize>,
+    path: std::path::PathBuf,
+    depth: usize,
+}
+
 struct Tile {
     index: usize,
     bytes: u64,
@@ -19,6 +25,21 @@ struct Tile {
 }
 
 impl Treemap {
+    pub(super) fn place(&self) -> discovery::Place {
+        discovery::Place::Map(Location {
+            folders: self.folders.clone(),
+            path: self.path.clone(),
+            depth: self.groups.len(),
+        })
+    }
+
+    pub(super) fn restore(&mut self, location: Location) {
+        self.folders = location.folders;
+        self.path = location.path;
+        self.groups.resize(location.depth, (0, 0));
+        self.dirty = true;
+    }
+
     fn load(&mut self, scan: &mut Scan) {
         self.dirty = false;
         let id = *self.folders.last().unwrap();
@@ -30,7 +51,13 @@ impl Treemap {
         self.bounds = None;
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, rect: Rect, scan: &mut Scan) -> Option<Action> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        scan: &mut Scan,
+        trail: &mut discovery::Trail,
+    ) -> Option<Action> {
         if self.folders.is_empty() {
             self.folders.push(0);
             self.path.clone_from(&scan.root);
@@ -68,6 +95,7 @@ impl Treemap {
         let mut left = header.left();
         if self.folders.len() > 1 || start != 0 {
             if button(ui, column(header, left, 54.), "map_root", "Root").clicked() {
+                trail.push(self.place());
                 self.folders.truncate(1);
                 self.path.clone_from(&scan.root);
                 self.load(scan);
@@ -76,6 +104,7 @@ impl Treemap {
             }
             left += 60.;
             if button(ui, column(header, left, 42.), "map_up", "Up").clicked() {
+                trail.push(self.place());
                 if start != 0 {
                     self.groups.pop();
                     self.bounds = None;
@@ -236,11 +265,13 @@ impl Treemap {
             }
         }
         if let Some(e) = drill {
+            trail.push(self.place());
             self.path.push(&e.name);
             self.folders.push(e.folder.unwrap());
             self.load(scan);
             ui.ctx().request_repaint();
         } else if let Some(group) = zoom {
+            trail.push(self.place());
             self.groups.push(group);
             self.bounds = None;
             ui.ctx().request_repaint();

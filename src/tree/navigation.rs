@@ -67,7 +67,11 @@ impl Tree {
                 if response.clicked()
                     || ui.is_enabled() && ui.input(|i| i.modifiers.command && i.key_pressed(key))
                 {
-                    self.view = view;
+                    if self.searching || self.view != view {
+                        self.remember();
+                        self.searching = false;
+                        self.view = view;
+                    }
                     ui.ctx().request_repaint();
                 }
                 if response.hovered() {
@@ -87,7 +91,7 @@ impl Tree {
                     Stroke::new(1_f32, Color32::from_gray(65)),
                 );
             }
-            if self.view == view {
+            if self.view == view && !self.searching {
                 p.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(2_f32, WHITE));
             }
             text(
@@ -98,7 +102,7 @@ impl Tree {
                 15.,
                 if !enabled {
                     Color32::from_gray(100)
-                } else if self.view == view || hover {
+                } else if self.view == view && !self.searching || hover {
                     WHITE
                 } else {
                     MUTED
@@ -130,6 +134,9 @@ impl Tree {
         });
         let none = (None, None);
         let Some(key) = key else { return none };
+        if mods.alt && matches!(key, Key::ArrowLeft | Key::ArrowRight) {
+            return none;
+        }
         if key == Key::A && mods.command {
             self.selected.extend(
                 self.lines

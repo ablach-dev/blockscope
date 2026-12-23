@@ -269,9 +269,38 @@ pub fn header(ui: &mut Ui, status: &str) -> bool {
     close
 }
 
-pub fn footer(ui: &Ui, body: Rect, counts: &str) -> bool {
+pub fn footer(
+    ui: &Ui,
+    body: Rect,
+    counts: &str,
+    skipped_label: Option<&str>,
+    chooser: bool,
+) -> (bool, bool) {
     let y = body.bottom() + if counts.is_empty() { 30. } else { 22. };
-    let r = Rect::from_min_size(pos2(body.right() - 114., y - 12.), vec2(114., 24.));
+    let r = Rect::from_min_size(pos2(body.right() - 68., y - 12.), vec2(68., 24.));
+    if chooser {
+        let link = r.translate(vec2(-112., 0.)).with_max_x(r.left() - 14.);
+        let notes = ui
+            .interact(link, Id::new("release_notes"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        ui.painter().text(
+            link.right_center(),
+            Align2::RIGHT_CENTER,
+            "Release notes",
+            FontId::proportional(13.),
+            if notes.hovered() || notes.has_focus() {
+                INK
+            } else {
+                MUTED
+            },
+        );
+        if notes.clicked() {
+            ui.ctx().open_url(OpenUrl::new_tab(concat!(
+                "https://github.com/ablach-dev/blockscope/releases/tag/v",
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
+    }
     let hover = ui
         .interact(r, Id::new("license"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -282,10 +311,27 @@ pub fn footer(ui: &Ui, body: Rect, counts: &str) -> bool {
         FontId::proportional(13.),
         if hover.hovered() { INK } else { MUTED },
     );
+    let mut end = r.left();
+    let mut skipped = false;
+    if let Some(label) = skipped_label {
+        let link = Rect::from_min_size(pos2(end - 148., y - 12.), vec2(148., 24.));
+        end = link.left() - 8.;
+        let response = ui
+            .interact(link, Id::new("skipped"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        ui.painter().text(
+            link.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.),
+            if response.hovered() { INK } else { MUTED },
+        );
+        skipped = response.on_hover_text("View skipped items").clicked();
+    }
     ui.painter()
         .with_clip_rect(Rect::from_min_max(
             pos2(body.left(), y - 14.),
-            pos2(r.left(), y + 14.),
+            pos2(end, y + 14.),
         ))
         .text(
             pos2(body.left(), y),
@@ -294,5 +340,5 @@ pub fn footer(ui: &Ui, body: Rect, counts: &str) -> bool {
             FontId::proportional(14.),
             MUTED,
         );
-    hover.clicked()
+    (hover.clicked(), skipped)
 }

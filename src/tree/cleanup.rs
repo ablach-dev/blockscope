@@ -352,11 +352,9 @@ impl Cleanup {
                 && ui.input(|i| i.key_pressed(Key::Escape))
                 && self.selected.is_empty())
         {
-            self.active = false;
             self.job = None;
             self.clear_selection();
-            ui.ctx().request_repaint();
-            return None;
+            return Some(Action::Back);
         }
         text(
             p,

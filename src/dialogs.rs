@@ -24,11 +24,12 @@ impl Item {
 }
 
 pub enum Dialog {
+    Skipped(crate::skipped::Report),
     BatchMenu(Vec<crate::tree::BatchItem>, Pos2),
     BatchConfirm(Vec<crate::tree::BatchItem>),
     Filters(crate::tree::cleanup::Filters),
     Review(crate::review::Review),
-    Menu(Item, Pos2),
+    Menu(Item, Pos2, bool),
     Confirm(Item),
     Properties(Item),
     Rename(Item, String),
@@ -38,6 +39,7 @@ pub enum Dialog {
     Message(&'static str, String),
 }
 pub enum Command {
+    Reveal(usize, usize),
     Batch(Vec<crate::tree::BatchItem>),
     Apply(crate::tree::cleanup::Filters),
     Recycle(Vec<crate::scan::Candidate>),
@@ -177,7 +179,7 @@ fn progress(ui: &mut Ui) {
 }
 
 impl Dialog {
-    fn menu(ctx: &Context, item: Item, at: Pos2) -> (Option<Self>, Option<Command>) {
+    fn menu(ctx: &Context, item: Item, at: Pos2, reveal: bool) -> (Option<Self>, Option<Command>) {
         let protected = item.protection();
         let mut chosen = None;
         let area = Area::new(Id::new("context_menu"))
@@ -194,12 +196,16 @@ impl Dialog {
                 for (route, label) in [
                     ("open", "Open"),
                     ("reveal", "Show in Explorer"),
+                    ("tree", "Show in Tree"),
                     ("copy", "Copy"),
                     ("copyPath", "Copy as path"),
                     ("rename", "Rename…"),
                     ("recycle", "Delete…"),
                     ("properties", "Properties"),
                 ] {
+                    if route == "tree" && !reveal {
+                        continue;
+                    }
                     if route == "copy" || route == "properties" {
                         ui.separator();
                     }
@@ -219,6 +225,7 @@ impl Dialog {
             });
         });
         match chosen {
+            Some("tree") => (None, Some(Command::Reveal(item.parent, item.slot))),
             Some("recycle") => (Some(Self::Confirm(item)), None),
             Some("properties") => (Some(Self::Properties(item)), None),
             Some("rename") => {
@@ -236,7 +243,7 @@ impl Dialog {
             {
                 (None, None)
             }
-            _ => (Some(Self::Menu(item, at)), None),
+            _ => (Some(Self::Menu(item, at, reveal)), None),
         }
     }
 
@@ -285,8 +292,15 @@ impl Dialog {
                 Some(files) => (None, Some(Command::Recycle(files))),
             };
         }
-        if let Self::Menu(item, at) = self {
-            return Self::menu(ctx, item, at);
+        if let Self::Skipped(report) = &mut self {
+            return if report.show(ctx) {
+                (None, None)
+            } else {
+                (Some(self), None)
+            };
+        }
+        if let Self::Menu(item, at, reveal) = self {
+            return Self::menu(ctx, item, at, reveal);
         }
         let id = Id::new(std::mem::discriminant(&self));
         let response = Modal::new(id)
@@ -448,7 +462,7 @@ impl Dialog {
                         filters.show(ui);
                         actions(ui, "Cancel", "Apply filters")
                     }
-                    Self::Menu(..) | Self::Review(_) => unreachable!(),
+                    Self::Menu(..) | Self::Review(_) | Self::Skipped(_) => unreachable!(),
                 }
             });
         if !matches!(self, Self::Downloading)

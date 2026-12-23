@@ -19,12 +19,35 @@ fn type_name(group: &Group) -> String {
 }
 
 impl Stats {
+    pub(super) fn place(&self) -> discovery::Place {
+        discovery::Place::Types(
+            self.drill
+                .as_ref()
+                .map(|(i, _)| self.analysis.groups[*i].extension.clone()),
+        )
+    }
+
+    pub(super) fn restore(&mut self, extension: Option<Box<str>>, scan: &Scan) {
+        self.drill = extension.and_then(|ext| {
+            let i = self
+                .analysis
+                .groups
+                .iter()
+                .position(|group| group.extension == ext)?;
+            let mut hits = Ranking::default();
+            hits.refresh(&scan.progress, |name, _| name == &*ext);
+            Some((i, hits))
+        });
+        self.reset_drill = false;
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
         scan: &Scan,
         types: bool,
+        trail: &mut discovery::Trail,
     ) -> Option<Action> {
         let data = &mut self.analysis;
         if std::mem::take(&mut self.dirty) {
@@ -86,6 +109,7 @@ impl Stats {
                 .on_hover_text("Back to file types")
                 .clicked()
             {
+                trail.push(self.place());
                 self.drill = None;
                 ui.ctx().request_repaint();
                 return None;
@@ -137,7 +161,12 @@ impl Stats {
         rows.set_clip_rect(body.intersect(ui.clip_rect()));
         rows.spacing_mut().item_spacing.y = 0.;
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("stats", scan.session, types, groups))
+            .id_salt((
+                "stats",
+                scan.session,
+                types,
+                drill.map(|(i, _)| &data.groups[*i].extension),
+            ))
             .auto_shrink([false, true]);
         if drill.is_some() && std::mem::take(&mut self.reset_drill) {
             scroll = scroll.vertical_scroll_offset(0.);
@@ -272,6 +301,7 @@ impl Stats {
             }
         });
         if let Some(i) = open {
+            trail.push(discovery::Place::Types(None));
             let mut hits = Ranking::default();
             hits.refresh(&scan.progress, |ext, _| ext == &*data.groups[i].extension);
             self.drill = Some((i, hits));

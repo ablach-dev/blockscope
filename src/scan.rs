@@ -1,6 +1,9 @@
+pub(crate) mod search;
+pub(crate) mod skipped;
 pub(super) mod stats;
 
 use serde_json::{Value, json};
+use skipped::Reason;
 use std::{
     fs, io,
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
@@ -67,7 +70,7 @@ struct Index {
     // Stable slots allow cleanup to poll just the newly discovered large files.
     large: Vec<(usize, usize)>,
     totals: Totals,
-    skipped: usize,
+    skipped: skipped::Counts,
     // Only one DFS branch is active. Ignore its outstanding reads if it was recycled.
     pruning: Option<usize>,
 }
@@ -153,33 +156,47 @@ impl Progress {
             start: Totals::default(),
             finished: None,
         });
-        self.visit(fs::read_dir(path)?, 0);
+        self.visit(fs::read_dir(path)?, 0, path);
         Ok(())
     }
     // Depth-first traversal keeps each active subtree contiguous in the running totals.
-    fn visit(&self, children: fs::ReadDir, id: usize) {
+    fn visit(&self, children: fs::ReadDir, id: usize, folder: &Path) {
         for item in children {
             if self.stop.load(Relaxed) {
                 return;
             }
-            let Ok((entry, meta)) = item.and_then(|e| e.metadata().map(|m| (e, m))) else {
-                self.index.lock().unwrap().skipped += 1;
-                continue;
+            let entry = match item {
+                Ok(entry) => entry,
+                Err(error) => {
+                    // Enumeration failed before Windows provided an entry name.
+                    self.skip(error.kind().into(), true, || folder.to_owned());
+                    continue;
+                }
+            };
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) => {
+                    self.skip(error.kind().into(), false, || entry.path());
+                    continue;
+                }
             };
             let Ok(name) = entry.file_name().into_string() else {
-                self.index.lock().unwrap().skipped += 1;
+                self.skip(Reason::InvalidName, false, || entry.path());
                 continue;
             };
             if meta.file_attributes() & 0x400 != 0 {
-                self.index.lock().unwrap().skipped += 1;
+                self.skip(Reason::ReparsePoint, false, || entry.path());
                 continue;
             }
             let children = if meta.is_dir() {
-                let Ok(items) = fs::read_dir(entry.path()) else {
-                    self.index.lock().unwrap().skipped += 1;
-                    continue;
-                };
-                Some(items)
+                let path = entry.path();
+                match fs::read_dir(&path) {
+                    Ok(items) => Some((items, path)),
+                    Err(error) => {
+                        self.skip(error.kind().into(), false, || path);
+                        continue;
+                    }
+                }
             } else {
                 None
             };
@@ -217,8 +234,8 @@ impl Progress {
                 kind,
             }));
             drop(idx);
-            if let (Some(items), Kind::Directory(n)) = (children, kind) {
-                self.visit(items, n);
+            if let (Some((items, path)), Kind::Directory(n)) = (children, kind) {
+                self.visit(items, n, &path);
                 let mut idx = self.index.lock().unwrap();
                 if idx.pruning == Some(n) {
                     idx.pruning = None;
@@ -294,7 +311,7 @@ impl Progress {
         } else if id != 0 {
             return json!({"error":"Folder unavailable. Refresh the scan."});
         }
-        let skipped = idx.skipped;
+        let skipped = idx.skipped.total();
         drop(idx);
         rows.sort_unstable_by_key(|r| std::cmp::Reverse(r[1].as_u64()));
         json!({"session":session,"revision":revision,"live":live,"rows":rows,"bytes":totals.bytes,"files":totals.files,"dirs":totals.dirs,"ms":ms,"skipped":skipped})
@@ -356,6 +373,23 @@ impl Progress {
         slot: usize,
     ) -> Result<PathBuf, String> {
         self.resolve(root, parent, slot, true)
+    }
+    pub(crate) fn ancestry(
+        &self,
+        mut parent: usize,
+        mut slot: usize,
+    ) -> Option<Vec<(usize, usize)>> {
+        let idx = self.index.lock().unwrap();
+        let mut chain = Vec::new();
+        loop {
+            let dir = idx.folders.get(parent)?;
+            dir.entries.get(slot)?.as_ref()?;
+            chain.push((parent, slot));
+            let Some(next) = dir.parent else { break };
+            (parent, slot) = next;
+        }
+        chain.reverse();
+        Some(chain)
     }
     // Resolve only indexed entries and recheck their identities before file operations.
     pub fn target(&self, root: &Path, folder: usize, slot: usize) -> Result<PathBuf, String> {
@@ -491,6 +525,10 @@ mod tests {
         let hit = &list[0];
         assert_eq!(hit.days, 180);
         assert_eq!(hit.path, dir.join("old"));
+        assert_eq!(
+            p.ancestry(hit.parent, hit.slot),
+            Some(vec![(0, 0), (hit.parent, hit.slot)])
+        );
         assert!(p.candidates(root, &mut cursor, now).is_empty());
         assert_eq!(
             p.recycle_target(root, hit.parent, hit.slot).unwrap(),
@@ -499,6 +537,7 @@ mod tests {
         fs::write(&hit.path, b"changed").unwrap();
         assert!(p.recycle_target(root, hit.parent, hit.slot).is_err());
         p.remove(0, 0);
+        assert!(p.ancestry(hit.parent, hit.slot).is_none());
         assert!(p.candidates(root, &mut 0, now).is_empty());
     }
 

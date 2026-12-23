@@ -12,8 +12,10 @@ use std::{
 };
 
 pub(crate) mod cleanup;
+mod discovery;
 mod history;
 mod navigation;
+mod search;
 mod stats;
 mod treemap;
 use cleanup::Cleanup;
@@ -38,6 +40,10 @@ pub enum ItemAction {
 }
 
 pub enum Action {
+    Back,
+    Search,
+    Collapse,
+    Reveal(usize, usize),
     Copy(Vec<BatchItem>),
     Batch(Vec<BatchItem>, bool),
     Review(Vec<crate::scan::Candidate>),
@@ -200,6 +206,13 @@ fn row_key(line: &Line, folders: &HashMap<usize, Folder>) -> Option<(usize, usiz
 
 #[derive(Default)]
 pub struct Tree {
+    trail: discovery::Trail,
+    restore: Option<discovery::Restore>,
+    scroll: f32,
+    offset: Option<f32>,
+    center: Option<usize>,
+    searching: bool,
+    search: search::Search,
     view: View,
     history: history::History,
     recorded: bool,
@@ -224,6 +237,8 @@ pub struct Tree {
 
 impl Tree {
     pub fn invalidate(&mut self) {
+        self.search.invalidate();
+        self.trail = Default::default();
         self.analysis = Default::default();
         self.treemap = Default::default();
         self.current = None;
@@ -236,26 +251,24 @@ impl Tree {
     pub fn footer(&self) -> String {
         if self.cleanup.active {
             return format!(
-                "{} matching {}  ·  {} indexed  ·  {} skipped",
+                "{} matching {}  ·  {} indexed",
                 number(self.cleanup.matches.len() as u64),
                 if self.cleanup.matches.len() == 1 {
                     "file"
                 } else {
                     "files"
                 },
-                number(self.stat("files")),
-                number(self.stat("skipped"))
+                number(self.stat("files"))
             );
         }
-        if self.view == View::History {
+        if !self.searching && self.view == View::History {
             return self.history.footer();
         }
-        if self.view != View::Tree {
+        if !self.in_tree() {
             return format!(
-                "{} files  ·  {}  ·  {} skipped",
+                "{} files  ·  {}",
                 number(self.stat("files")),
-                size(self.stat("bytes")),
-                number(self.stat("skipped"))
+                size(self.stat("bytes"))
             );
         }
         if !self.selected.is_empty() {
@@ -290,6 +303,11 @@ impl Tree {
             0,
             Folder::read(&mut self.stats, self.sort, &self.filter.to_lowercase()),
         );
+        if !self.live()
+            && let Some(restore) = self.restore.take()
+        {
+            restore.apply(self, scan);
+        }
         self.rebuild(scan);
         self.updated = Some(Instant::now());
     }
@@ -357,10 +375,7 @@ impl Tree {
                 number(root.len() as u64)
             )
         };
-        self.footer = format!(
-            "{count}     {} skipped in scan",
-            number(self.stat("skipped"))
-        );
+        self.footer = count;
     }
 
     pub fn managing_history(&self) -> bool {
@@ -456,10 +471,17 @@ impl Tree {
                 self.stat("skipped"),
             );
         }
+        if child.is_enabled() && scan.error.is_none() {
+            self.navigate_input(&child, scan);
+        }
         if self.cleanup.active {
             return self.cleanup.show(&mut child, rect, scan, self.live());
         }
         let rect = self.navigation(&mut child, rect, scan);
+        if self.searching && scan.error.is_none() {
+            let mut results = child.new_child(UiBuilder::new().id_salt("search").max_rect(rect));
+            return self.search.show(&mut results, rect, scan);
+        }
         if scan.error.is_some() && !self.recorded {
             self.recorded = true;
             self.history
@@ -482,11 +504,15 @@ impl Tree {
         match self.view {
             View::Tree => {}
             View::History => return self.history.show(&mut child, rect),
-            View::Treemap => return self.treemap.show(&mut child, rect, scan),
+            View::Treemap => return self.treemap.show(&mut child, rect, scan, &mut self.trail),
             View::Largest | View::Types => {
-                return self
-                    .analysis
-                    .show(&mut child, rect, scan, self.view == View::Types);
+                return self.analysis.show(
+                    &mut child,
+                    rect,
+                    scan,
+                    self.view == View::Types,
+                    &mut self.trail,
+                );
             }
         }
         let width = ui.ctx().screen_rect().width();
@@ -529,6 +555,14 @@ impl Tree {
             if stacked { 109. } else { 63. },
         );
         let (mut action, filtered) = self.toolbar(&mut child, toolbar, scan, stacked);
+        if matches!(action, Some(Action::Collapse)) {
+            self.collapse(scan);
+            action = None;
+        } else if matches!(action, Some(Action::Search)) {
+            self.start_search();
+            ui.ctx().request_repaint();
+            return None;
+        }
         let header = band(rect, toolbar.bottom(), HEAD);
         let columns = Columns::new(header, narrow);
         let sorted = columns.heading(&child, header, &mut self.sort);
@@ -565,58 +599,67 @@ impl Tree {
         }
         let mut rows = child.new_child(UiBuilder::new().max_rect(list));
         rows.set_clip_rect(child.clip_rect().intersect(list));
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .show_viewport(&mut rows, |ui, _| {
-                let content = ui.max_rect();
-                let start = content.top();
-                if let Some(n) = reveal {
-                    ui.scroll_to_rect(band(content, start + n as f32 * ROW, ROW), None);
-                }
-                if let Some(id) = jump {
-                    if let Some(index) = self.lines.iter().position(|line| match line.row {
-                        Row::Item(i) if line.parent == 0 => {
-                            self.folders[&0].entries[i].folder == Some(id)
-                        }
-                        _ => false,
-                    }) {
-                        ui.scroll_to_rect(
-                            band(content, start + index as f32 * ROW, ROW),
-                            Some(Align::Center),
-                        );
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, true]);
+        if let Some(offset) = self.offset.take() {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        let output = scroll.show_viewport(&mut rows, |ui, _| {
+            let content = ui.max_rect();
+            let start = content.top();
+            if let Some(n) = self.center.take() {
+                ui.scroll_to_rect(
+                    band(content, start + n as f32 * ROW, ROW),
+                    Some(Align::Center),
+                );
+            }
+            if let Some(n) = reveal {
+                ui.scroll_to_rect(band(content, start + n as f32 * ROW, ROW), None);
+            }
+            if let Some(id) = jump {
+                if let Some(index) = self.lines.iter().position(|line| match line.row {
+                    Row::Item(i) if line.parent == 0 => {
+                        self.folders[&0].entries[i].folder == Some(id)
                     }
-                }
-                let height = if self.lines.is_empty() {
-                    99.
-                } else {
-                    self.lines.len() as f32 * ROW
-                };
-                let body = band(content, start, height + 1.);
-                ui.expand_to_include_rect(body);
-                panel(ui.painter(), body);
-                if self.lines.is_empty() {
-                    let msg = self.folders[&0].error.as_deref().unwrap_or_else(|| {
-                        if !self.filter.is_empty() {
-                            "No matching entries"
-                        } else if self.live() {
-                            ""
-                        } else {
-                            "This folder is empty"
-                        }
-                    });
-                    text(
-                        ui.painter(),
-                        body.shrink(15.),
-                        Align2::CENTER_CENTER,
-                        msg,
-                        15.,
-                        MUTED,
+                    _ => false,
+                }) {
+                    ui.scroll_to_rect(
+                        band(content, start + index as f32 * ROW, ROW),
+                        Some(Align::Center),
                     );
-                    return action;
                 }
-                action.or(self.rows(ui, scan, content, start, &columns))
-            })
-            .inner
+            }
+            let height = if self.lines.is_empty() {
+                99.
+            } else {
+                self.lines.len() as f32 * ROW
+            };
+            let body = band(content, start, height + 1.);
+            ui.expand_to_include_rect(body);
+            panel(ui.painter(), body);
+            if self.lines.is_empty() {
+                let msg = self.folders[&0].error.as_deref().unwrap_or_else(|| {
+                    if !self.filter.is_empty() {
+                        "No matching entries"
+                    } else if self.live() {
+                        ""
+                    } else {
+                        "This folder is empty"
+                    }
+                });
+                text(
+                    ui.painter(),
+                    body.shrink(15.),
+                    Align2::CENTER_CENTER,
+                    msg,
+                    15.,
+                    MUTED,
+                );
+                return action;
+            }
+            action.or(self.rows(ui, scan, content, start, &columns))
+        });
+        self.scroll = output.state.offset.y;
+        output.inner
     }
 
     // Only count top-level selections: a selected folder already includes its children.
@@ -832,6 +875,8 @@ impl Tree {
         panel(ui.painter(), rect);
         let bar = band(rect.shrink2(vec2(18., 0.)), rect.top() + 14., 34.);
         let busy = self.live() && !scan.stopped;
+        let compact = !narrow && bar.width() < 730.;
+        let step = if compact { 33. } else { 39. };
         let mut action = None;
         for (i, (icon, help)) in [
             (Action::Pick, "New scan — choose a folder or drive"),
@@ -841,11 +886,19 @@ impl Tree {
                 (Action::Refresh, "Rescan")
             },
             (Action::Clear, "Clear results and return home"),
+            (Action::Search, "Search entire scan (Ctrl+Shift+F)"),
+            (Action::Collapse, "Collapse all folders"),
         ]
         .into_iter()
         .enumerate()
         {
-            let r = Rect::from_min_size(bar.min + vec2(i as f32 * 39., 0.), vec2(34., 34.));
+            let r = Rect::from_min_size(bar.min + vec2(i as f32 * step, 0.), vec2(step - 5., 34.));
+            if matches!(icon, Action::Collapse) && self.open.len() <= 1
+                || matches!(icon, Action::Search) && scan.error.is_some()
+            {
+                tool_icon(ui.painter(), r.center(), &icon, Color32::from_gray(85));
+                continue;
+            }
             let response = button(ui, r, help, "").on_hover_text(help);
             let active = response.hovered() || response.has_focus();
             if active {
@@ -861,8 +914,7 @@ impl Tree {
                 action = Some(icon);
             }
         }
-        let compact = !narrow && bar.width() < 730.;
-        let filter_width = if compact { 126. } else { 205. };
+        let filter_width = if compact { 112. } else { 205. };
         let filter = if narrow {
             bar.translate(vec2(0., 46.))
         } else {
@@ -875,20 +927,22 @@ impl Tree {
         };
         let explore_width = if compact { 84. } else { 147. };
         let explore = column(bar, right - explore_width, explore_width);
-        let cleanup = column(bar, explore.left() - 106., 98.);
+        let cleanup_width = if compact { 82. } else { 98. };
+        let cleanup = column(bar, explore.left() - cleanup_width - 8., cleanup_width);
         ui.painter().rect_filled(cleanup, 0, TRACK);
         if button(ui, cleanup, "cleanup", "Cleanup")
             .on_hover_text("Review large or unused files before choosing what to remove")
             .clicked()
         {
+            self.remember();
             self.cleanup.active = true;
             self.cleanup.sync(scan);
             ui.ctx().request_repaint();
         }
         let crumbs = column(
             bar,
-            bar.left() + 124.,
-            (cleanup.left() - bar.left() - 136.).max(0.),
+            bar.left() + 5. * step + 7.,
+            (cleanup.left() - bar.left() - 5. * step - 19.).max(0.),
         );
         let path = scan.root.to_string_lossy();
         let location = if compact {
@@ -1494,6 +1548,14 @@ fn tool_icon(p: &Painter, center: Pos2, action: &Action, color: Color32) {
             (3., 17.),
             (3., 9.),
         ]),
+        Action::Search => {
+            p.circle_stroke(origin + vec2(8., 8.), 6., Stroke::new(1.5_f32, color));
+            draw(&[(12., 12.), (18., 18.)]);
+        }
+        Action::Collapse => {
+            draw(&[(4., 3.), (10., 8.), (16., 3.)]);
+            draw(&[(4., 17.), (10., 12.), (16., 17.)]);
+        }
         Action::Stop => draw(&[(4., 4.), (16., 4.), (16., 16.), (4., 16.), (4., 4.)]),
         _ => unreachable!(),
     }

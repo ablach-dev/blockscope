@@ -6,6 +6,7 @@ mod home;
 mod items;
 mod review;
 mod scan;
+mod skipped;
 mod tree;
 mod update;
 use dialogs::{Dialog, Item};
@@ -226,6 +227,15 @@ impl App {
         self.toast = None;
     }
 
+    fn rescan(&mut self, rename: Option<((usize, usize), String)>) {
+        let Some(scan) = &self.scan else { return };
+        let next = self.tree.for_rescan(rename);
+        self.session += 1;
+        self.scan = Some(Scan::new(scan.root.clone(), self.session));
+        self.tree = next;
+        self.toast = None;
+    }
+
     fn event(&mut self, event: Event, ctx: &Context, window: &eframe::Frame) {
         match event {
             Event::Checked(release) => self.release = release,
@@ -330,7 +340,13 @@ impl App {
                 }
             }
             Action::Clear => self.reset(None),
-            Action::Refresh => self.reset(self.scan.as_ref().map(|s| s.root.clone())),
+            Action::Refresh => self.rescan(None),
+            Action::Back => self.tree.travel(self.scan.as_mut().unwrap(), false),
+            Action::Reveal(parent, slot) => {
+                self.tree
+                    .reveal(self.scan.as_mut().unwrap(), parent, slot)?
+            }
+            Action::Search | Action::Collapse => unreachable!(),
             Action::Explore => {
                 if let Some(scan) = &self.scan {
                     Command::new("explorer.exe")
@@ -370,6 +386,7 @@ impl App {
                         item,
                         ctx.pointer_interact_pos()
                             .unwrap_or(ctx.screen_rect().center()),
+                        !self.tree.in_tree(),
                     ),
                     ItemAction::Properties => Dialog::Properties(item),
                     ItemAction::Rename | ItemAction::Delete if item.protection().is_some() => {
@@ -428,6 +445,10 @@ impl App {
 
     fn command(&mut self, cmd: dialogs::Command, ctx: &Context) -> Result<(), String> {
         match cmd {
+            dialogs::Command::Reveal(parent, slot) => {
+                self.tree
+                    .reveal(self.scan.as_mut().unwrap(), parent, slot)?
+            }
             dialogs::Command::Batch(items) => {
                 let label = format!("{} selected items", items.len());
                 self.recycle(ctx, items.into_iter().map(|item| item.key).collect(), label);
@@ -454,7 +475,7 @@ impl App {
                     let path = scan.progress.target(&scan.root, parent, slot)?;
                     items::action(action, &path, &name)?;
                     if action == "rename" {
-                        self.reset(Some(scan.root.clone()));
+                        self.rescan(Some(((parent, slot), name)));
                     }
                 }
             }
@@ -557,7 +578,10 @@ impl eframe::App for App {
                     String::new()
                 } else {
                     if home::show(ui, rect)
-                        || ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
+                        || (interactive
+                            && !ctx.memory(|m| m.has_focus(Id::new("release_notes")))
+                            && ctx
+                                .input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)))
                     {
                         action = Some(Action::Pick);
                     }
@@ -580,7 +604,7 @@ impl eframe::App for App {
                         Color32::WHITE,
                     );
                 }
-                if chrome::footer(
+                let (license, skipped) = chrome::footer(
                     ui,
                     rect.with_max_y(if home && self.tree.browsing_history() {
                         bounds.bottom() - 45.
@@ -588,9 +612,19 @@ impl eframe::App for App {
                         rect.bottom()
                     }),
                     &footer,
-                ) && self.dialog.is_none()
-                {
+                    self.tree.skipped_label().as_deref(),
+                    home && !self.tree.browsing_history(),
+                );
+                if interactive && license {
                     self.dialog = Some(Dialog::License(0));
+                } else if interactive
+                    && skipped
+                    && let Some(scan) = &self.scan
+                {
+                    self.dialog = Some(Dialog::Skipped(skipped::Report::new(
+                        &scan.progress,
+                        &scan.root,
+                    )));
                 }
             });
         if close {
