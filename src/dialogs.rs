@@ -182,6 +182,7 @@ fn release_notes(ui: &mut Ui) -> Decision {
                 if let Some(title) = line.strip_prefix("## ") {
                     ui.add_space(6.);
                     ui.label(RichText::new(title).size(18.).color(Color32::WHITE));
+                    ui.separator();
                 } else if line == "Thanks for using Blockscope!" {
                     ui.add_space(6.);
                     ui.weak(line);
