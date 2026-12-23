@@ -72,7 +72,9 @@ Scanning runs locally. Blockscope checks the [latest stable GitHub release](http
 
 `%LOCALAPPDATA%\Blockscope` holds scan summaries (including paths and top-level names) in `history.json` and window size, sort order and Cleanup preferences in `preferences.json`. Folder exclusions apply only to the current scan. The full index stays in memory.
 
-Choose **Update and restart** to download a newer version. Blockscope checks the executable's size and SHA-256 digest against GitHub's release metadata before installing. If the executable cannot be replaced, choose a new writable location instead. Blockscope then restarts automatically with an empty scan. No administrator privileges are requested. Versions through 0.1.2 require one manual restart after updating.
+Choose **Update and restart** to download a newer version. Blockscope checks the executable's size and SHA-256 digest against GitHub's release metadata before installing. If the executable cannot be replaced, choose a new writable location instead. Starting with the updater in 0.7.1, Blockscope checks the installed file again before restarting. A failed check blocks restart, not the preceding installation. No administrator privileges are requested. Versions through 0.1.2 require one manual restart after updating.
+
+For manual downloads, compare `(Get-FileHash .\Blockscope.exe -Algorithm SHA256).Hash` in PowerShell with the release checksum. A match confirms identical bytes, not publisher identity or safety. If Windows flags a download, leave protection enabled and do not run it.
 
 ## Building from source
 
@@ -86,6 +88,8 @@ cargo build --locked --release
 The portable executable is `target\release\blockscope.exe`. For each release, build with a fresh `--target-dir` reserved for production. Launch the packaged executable from an empty folder, verify it opens directly to the folder chooser, and refresh `blockscope.png` from that window before committing. Use a stable `vMAJOR.MINOR.PATCH` tag matching `Cargo.toml` and upload the same executable as `Blockscope.exe`. Download and launch it again after publishing. The updater ignores prereleases and assets without a SHA-256 digest.
 
 Add `releases/<version>.md` before building. Use `##` headings and plain paragraphs, end with “Thanks for using Blockscope!” and publish the same file as the GitHub release notes.
+
+Build the final package from the clean, committed source. Run `.\release-checksum.ps1 -Exe <path-to-Blockscope.exe>` from the repository root and attach the resulting `SHA256SUMS.txt` alongside the executable. Tag the exact commit listed in the file. Never replace a published executable under the same version; issue a new patch instead.
 
 ## License
 

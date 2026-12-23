@@ -162,7 +162,7 @@ fn install_update(
 
 enum Event {
     Checked(Option<update::Release>),
-    Downloaded(std::io::Result<tempfile::NamedTempFile>),
+    Downloaded(update::Release, std::io::Result<tempfile::NamedTempFile>),
     Recycling(usize, usize),
     Recycled(usize, usize, Option<String>),
 }
@@ -239,19 +239,19 @@ impl App {
     fn event(&mut self, event: Event, ctx: &Context, window: &eframe::Frame) {
         match event {
             Event::Checked(release) => self.release = release,
-            Event::Downloaded(result) => {
+            Event::Downloaded(release, result) => {
                 self.dialog = match result.and_then(|file| install_update(window, file.path())) {
-                    Ok(Some(path)) => match Command::new(&path).spawn() {
+                    Ok(Some(path)) => match release
+                        .verified_install(&path)
+                        .and_then(|_guard| Command::new(&path).spawn())
+                    {
                         Ok(_) => {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                             None
                         }
                         Err(e) => Some(Dialog::Message(
-                            "Update installed",
-                            format!(
-                                "Could not restart automatically: {e}. Open {} manually.",
-                                path.display()
-                            ),
+                            "Update restart blocked",
+                            format!("Could not verify or start the installed update: {e}"),
                         )),
                     },
                     Ok(None) => None,
@@ -464,7 +464,10 @@ impl App {
             }
             dialogs::Command::Install(release) => {
                 self.dialog = Some(Dialog::Downloading);
-                self.background(ctx, move || Event::Downloaded(release.download()));
+                self.background(ctx, move || {
+                    let result = release.download();
+                    Event::Downloaded(release, result)
+                });
             }
             dialogs::Command::File(item, action, name) => {
                 let scan = self.scan.as_ref().unwrap();

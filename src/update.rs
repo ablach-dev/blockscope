@@ -3,7 +3,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::c_void,
-    io::{self, Write},
+    fs::File,
+    io::{self, Read, Write},
+    os::windows::fs::OpenOptionsExt,
     path::Path,
     ptr::{null, null_mut},
 };
@@ -145,6 +147,32 @@ impl Release {
         }
         Ok(())
     }
+    // Keep this handle open through process creation, denying writes and deletion.
+    pub(crate) fn verified_install(&self, path: &Path) -> io::Result<File> {
+        let mut file = File::options()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(path)?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0u8; 32768];
+        if file.metadata()?.len() == self.size as u64 {
+            loop {
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+            }
+            if format!("{:x}", hash.finalize()) == self.digest {
+                return Ok(file);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Installed file does not match the release. Blockscope will not restart.",
+        ))
+    }
+
     pub fn download(&self) -> io::Result<tempfile::NamedTempFile> {
         let path = format!(
             "/ablach-dev/blockscope/releases/download/v{}/Blockscope.exe",
@@ -186,6 +214,31 @@ mod tests {
         data["assets"][0]["digest"] = Value::Null;
         assert!(Release::parse(&data, &current).is_none());
     }
+    #[test]
+    fn restart_requires_an_unchanged_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.bin");
+        let bytes = b"MZtest";
+        let release = Release {
+            version: Version::new(1, 0, 0),
+            size: bytes.len(),
+            digest: format!("{:x}", Sha256::digest(bytes)),
+        };
+        std::fs::write(&path, bytes).unwrap();
+        let guard = release.verified_install(&path).unwrap();
+        assert!(std::fs::write(&path, b"MZfake").is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(guard);
+        for altered in [b"MZfake".as_slice(), b"MZ", b"MZtest-extra"] {
+            std::fs::write(&path, altered).unwrap();
+            assert_eq!(
+                release.verified_install(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires a published release and network access"]
     fn published_asset_matches_github() {
