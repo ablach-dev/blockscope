@@ -269,14 +269,21 @@ pub fn header(ui: &mut Ui, status: &str) -> bool {
     close
 }
 
+pub enum FooterAction {
+    Notes,
+    License,
+    Skipped,
+}
+
 pub fn footer(
     ui: &Ui,
     body: Rect,
     counts: &str,
     skipped_label: Option<&str>,
     chooser: bool,
-) -> (bool, bool) {
+) -> Option<FooterAction> {
     let y = body.bottom() + if counts.is_empty() { 30. } else { 22. };
+    let mut action = None;
     let r = Rect::from_min_size(pos2(body.right() - 68., y - 12.), vec2(68., 24.));
     if chooser {
         let link = r.translate(vec2(-112., 0.)).with_max_x(r.left() - 14.);
@@ -295,10 +302,7 @@ pub fn footer(
             },
         );
         if notes.clicked() {
-            ui.ctx().open_url(OpenUrl::new_tab(concat!(
-                "https://github.com/ablach-dev/blockscope/releases/tag/v",
-                env!("CARGO_PKG_VERSION")
-            )));
+            action = Some(FooterAction::Notes);
         }
     }
     let hover = ui
@@ -312,7 +316,9 @@ pub fn footer(
         if hover.hovered() { INK } else { MUTED },
     );
     let mut end = r.left();
-    let mut skipped = false;
+    if hover.clicked() {
+        action = Some(FooterAction::License);
+    }
     if let Some(label) = skipped_label {
         let link = Rect::from_min_size(pos2(end - 148., y - 12.), vec2(148., 24.));
         end = link.left() - 8.;
@@ -326,7 +332,9 @@ pub fn footer(
             FontId::proportional(14.),
             if response.hovered() { INK } else { MUTED },
         );
-        skipped = response.on_hover_text("View skipped items").clicked();
+        if response.on_hover_text("View skipped items").clicked() {
+            action = Some(FooterAction::Skipped);
+        }
     }
     ui.painter()
         .with_clip_rect(Rect::from_min_max(
@@ -340,5 +348,5 @@ pub fn footer(
             FontId::proportional(14.),
             MUTED,
         );
-    (hover.clicked(), skipped)
+    action
 }

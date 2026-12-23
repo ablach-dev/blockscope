@@ -604,7 +604,7 @@ impl eframe::App for App {
                         Color32::WHITE,
                     );
                 }
-                let (license, skipped) = chrome::footer(
+                let footer_action = chrome::footer(
                     ui,
                     rect.with_max_y(if home && self.tree.browsing_history() {
                         bounds.bottom() - 45.
@@ -615,16 +615,14 @@ impl eframe::App for App {
                     self.tree.skipped_label().as_deref(),
                     home && !self.tree.browsing_history(),
                 );
-                if interactive && license {
-                    self.dialog = Some(Dialog::License(0));
-                } else if interactive
-                    && skipped
-                    && let Some(scan) = &self.scan
-                {
-                    self.dialog = Some(Dialog::Skipped(skipped::Report::new(
-                        &scan.progress,
-                        &scan.root,
-                    )));
+                if interactive && let Some(clicked) = footer_action {
+                    self.dialog = match clicked {
+                        chrome::FooterAction::Notes => Some(Dialog::Notes),
+                        chrome::FooterAction::License => Some(Dialog::License(0)),
+                        chrome::FooterAction::Skipped => self.scan.as_ref().map(|scan| {
+                            Dialog::Skipped(skipped::Report::new(&scan.progress, &scan.root))
+                        }),
+                    };
                 }
             });
         if close {

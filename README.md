@@ -16,7 +16,7 @@ Download **Blockscope.exe** and run it from a folder you can write to. No instal
 
 Blockscope remembers your last window size and whether it was maximized. Normal windows reopen centered and fit within the monitor's work area. No scan starts automatically. Click **Select location**, press **Ctrl+O**, or drop one folder or drive onto the window. Results appear as the scanner finds entries.
 
-Choose **Release notes** beside **Licenses** on the home screen to open the GitHub notes for your installed version.
+Choose **Release notes** beside **Licenses** on the home screen to read what changed in your installed version, even offline. **View on GitHub** opens that release in your browser.
 
 Switch views at any time with the tabs or **Ctrl+1** through **Ctrl+5**. Results update as the scan progresses.
 
@@ -85,7 +85,7 @@ cargo build --locked --release
 
 The portable executable is `target\release\blockscope.exe`. For each release, build with a fresh `--target-dir` reserved for production. Launch the packaged executable from an empty folder, verify it opens directly to the folder chooser, and refresh `blockscope.png` from that window before committing. Use a stable `vMAJOR.MINOR.PATCH` tag matching `Cargo.toml` and upload the same executable as `Blockscope.exe`. Download and launch it again after publishing. The updater ignores prereleases and assets without a SHA-256 digest.
 
-End each release’s patch notes with “Thanks for using Blockscope!”
+Add `releases/<version>.md` before building. Use `##` headings and plain paragraphs, end with “Thanks for using Blockscope!” and publish the same file as the GitHub release notes.
 
 ## License
 

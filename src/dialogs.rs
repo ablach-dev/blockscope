@@ -24,6 +24,7 @@ impl Item {
 }
 
 pub enum Dialog {
+    Notes,
     Skipped(crate::skipped::Report),
     BatchMenu(Vec<crate::tree::BatchItem>, Pos2),
     BatchConfirm(Vec<crate::tree::BatchItem>),
@@ -164,6 +165,60 @@ fn actions_enabled(ui: &mut Ui, cancel: &str, accept: &str, enabled: bool) -> De
     })
     .inner
 }
+fn release_notes(ui: &mut Ui) -> Decision {
+    const NOTES: &str = include_str!(concat!("../releases/", env!("CARGO_PKG_VERSION"), ".md"));
+    ui.horizontal(|ui| {
+        ui.heading("Release notes");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.weak(concat!("Blockscope v", env!("CARGO_PKG_VERSION")));
+        });
+    });
+    ui.separator();
+    ScrollArea::vertical()
+        .max_height((ui.ctx().screen_rect().height() - 210.).min(420.))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for line in NOTES.lines().filter(|line| !line.is_empty()) {
+                if let Some(title) = line.strip_prefix("## ") {
+                    ui.add_space(6.);
+                    ui.label(RichText::new(title).size(18.).color(Color32::WHITE));
+                } else if line == "Thanks for using Blockscope!" {
+                    ui.add_space(6.);
+                    ui.weak(line);
+                } else {
+                    ui.add(Label::new(line).wrap().selectable(true));
+                }
+            }
+        });
+    ui.separator();
+    ui.add_space(3.);
+    ui.horizontal(|ui| {
+        if ui
+            .add(Button::new("View on GitHub").min_size(vec2(142., 38.)))
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            ui.ctx().open_url(OpenUrl::new_tab(concat!(
+                "https://github.com/ablach-dev/blockscope/releases/tag/v",
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(Button::new("Close").min_size(vec2(76., 38.)))
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                Decision::Cancel
+            } else {
+                Decision::Keep
+            }
+        })
+        .inner
+    })
+    .inner
+}
+
 fn progress(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.), Sense::hover());
     ui.painter().rect_filled(r, 0., Color32::from_gray(50));
@@ -309,6 +364,8 @@ impl Dialog {
             .show(ctx, |ui| {
                 ui.set_width(if matches!(self, Self::License(_)) {
                     (ctx.screen_rect().width() - 90.).min(660.)
+                } else if matches!(self, Self::Notes) {
+                    (ctx.screen_rect().width() - 90.).min(510.)
                 } else {
                     400.
                 });
@@ -321,6 +378,7 @@ impl Dialog {
                     ui.separator();
                 }
                 match &mut self {
+                    Self::Notes => release_notes(ui),
                     Self::Update(r) => {
                         ui.heading("Update available");
                         ui.label(format!("Blockscope {} is ready to install.", r.version));
