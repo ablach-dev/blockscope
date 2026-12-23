@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "blockscope"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "clipboard-win",
  "eframe",
